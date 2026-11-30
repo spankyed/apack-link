@@ -107,7 +107,8 @@ export interface Options {
   /**
    * Handed what a listener threw (`onFrame`, `onEnd`), what opening a connection threw, or what a transport threw
    * where it was handed something to send or closed. Without it, each is thrown again in a turn of its own, to be
-   * reported as anything uncaught is.
+   * reported as anything uncaught is. What closing a transport throws is not handed on where it is closed for being
+   * turned away, for being too narrow to carry a link, or for having thrown when it was handed something to send.
    */
   thrown?(error: unknown): void
   /** What batches are encoded in. Both ends are given the same. JSON unless given. */
