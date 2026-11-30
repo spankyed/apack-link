@@ -160,6 +160,51 @@ describe('a link that opens its own connections', () => {
     expect(made).toHaveLength(2)
   })
 
+  it('retries when the first connection cannot be opened, and refuses bad options before opening', () => {
+    const { clock, pass } = moved()
+    const { open, made } = dialled()
+    let opens = 0
+    expect(() => dial(() => { opens++; return open() }, { reopen: { clock, first: 200, most: 100 } })).toThrow(RangeError)
+    expect(opens).toBe(0)
+    const thrown: unknown[] = []
+    let refusing = true
+    dial(() => {
+      opens++
+      if (refusing) throw new Error('first refused')
+      return open()
+    }, { reopen: { clock }, thrown: (error) => { thrown.push(error) } })
+    expect(opens).toBe(1)
+    expect(thrown).toEqual([new Error('first refused')])
+    expect(made).toHaveLength(0)
+    pass(99)
+    expect(opens).toBe(1)
+    refusing = false
+    pass(1)
+    expect(opens).toBe(2)
+    expect(made).toHaveLength(1)
+  })
+
+  it('hands on what reading a broken opened transport throws and keeps reopening', () => {
+    const { clock, pass } = moved()
+    const { open, made } = dialled()
+    const thrown: unknown[] = []
+    let broken = false
+    dial(() => {
+      if (broken) return undefined as never
+      return open()
+    }, { reopen: { clock }, thrown: (error) => { thrown.push(error) } })
+    broken = true
+    made[0]!.close()
+    pass(100)
+    expect(thrown).toHaveLength(1)
+    expect(thrown[0]).toBeInstanceOf(TypeError)
+    broken = false
+    pass(199)
+    expect(made).toHaveLength(1)
+    pass(1)
+    expect(made).toHaveLength(2)
+  })
+
   it('clamps defaulted first to most when only most is given, honors explicit first past default most, and throws when explicit first > most', () => {
     const { clock, pass } = moved()
     const { open, made } = dialled()

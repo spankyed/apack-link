@@ -425,8 +425,8 @@ interface Options {
   reopen?: Reopen
   /**
    * Handed what a listener threw (`onFrame`, `onEnd`), what opening a connection threw, or what a transport threw
-   * where it was handed something to send. Without it, each is thrown again in a turn of its own, to be reported
-   * as anything uncaught is.
+   * where it was handed something to send or closed. Without it, each is thrown again in a turn of its own, to be
+   * reported as anything uncaught is.
    */
   thrown?(error: unknown): void
   /** What batches are encoded in. Both ends are given the same. JSON unless given. */

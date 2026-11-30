@@ -106,8 +106,8 @@ export interface Options {
   reopen?: Reopen
   /**
    * Handed what a listener threw (`onFrame`, `onEnd`), what opening a connection threw, or what a transport threw
-   * where it was handed something to send. Without it, each is thrown again in a turn of its own, to be reported
-   * as anything uncaught is.
+   * where it was handed something to send or closed. Without it, each is thrown again in a turn of its own, to be
+   * reported as anything uncaught is.
    */
   thrown?(error: unknown): void
   /** What batches are encoded in. Both ends are given the same. JSON unless given. */
@@ -294,14 +294,18 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
         // What cannot be opened, or carried, is a connection that did not hold. One that takes no message as long
         // as any link needs never will: the link ends, saying so.
         let opened: Transport
-        try { opened = (over as () => Transport)() } catch (error) {
+        let most: number | undefined
+        try {
+          opened = (over as () => Transport)()
+          most = opened.most
+        } catch (error) {
           tell({ is: 'unopened' })
           report(error)
           return
         }
-        if (opened.most !== undefined && opened.most < LEAST) {
+        if (most !== undefined && most < LEAST) {
           try { opened.close() } catch { /* it is not this link's to report */ }
-          tell({ is: 'narrow', most: opened.most })
+          tell({ is: 'narrow', most })
           return
         }
         try { carry(opened) } catch (error) {
