@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // What gives a link's ids their meaning. A link carries frames in order and knows nothing of what they are for; a
 // peer matches an ask to its answer and a followed view to what it is shown, for one system at one end.
 //
@@ -40,6 +41,8 @@ export interface Port {
 
 export interface Following {
   stop(): void
+  /** Stops following this view. Equivalent to `stop()`. */
+  [Symbol.dispose]?(): void
   /**
    * Calls `then` once this view has been shown everything kept before the call. `soon` says something is
    * blocked on it. Offered by a system that runs views; one reached across a link has none.
@@ -147,7 +150,16 @@ interface Held {
 interface Round { readonly upTo: number; readonly waiting: Set<Work> }
 
 /** Joins a system to the other end of a link: `mine` is what this system offers, and what is returned is what the other does. */
-export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
+export function join(link: Link, mine: Port, options: JoinOptions = {}): Omit<Port, 'follow'> & {
+  follow(
+    feature: string,
+    view: string,
+    args: unknown,
+    shown: (update: unknown, how?: Sending) => void,
+    over: (failure: Failure, how?: Sending) => void,
+    how?: Sending,
+  ): Following & Disposable
+} {
   const boundFrames = options.bound?.frames ?? HOLD_BOUND.frames
   const boundSize = options.bound?.size ?? HOLD_BOUND.size
   if (!isBound(boundFrames, 1)) throw new RangeError('bound.frames is 1 at least')
@@ -471,7 +483,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
       return () => { if (asked.delete(id)) { settle(); hand({ frame: { kind: 'left', id } }) } }
     },
     follow: (feature, view, args, shown, over, how) => {
-      if (closed) { over(disconnected()); return { stop: () => {} } }
+      if (closed) { over(disconnected()); const stop = (): void => {}; return { stop, [Symbol.dispose]: stop } }
       const id = ++views
       followed.set(id, { shown, over })
       hand({
@@ -479,7 +491,8 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
         ...(how ? { how } : {}),
         refused: () => { if (followed.delete(id)) over(unsendable()); return undefined },
       })
-      return { stop: () => { if (followed.delete(id)) hand({ frame: { kind: 'unfollow', id } }) } }
+      const stop = (): void => { if (followed.delete(id)) hand({ frame: { kind: 'unfollow', id } }) }
+      return { stop, [Symbol.dispose]: stop }
     },
   }
 }

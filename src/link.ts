@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // One end of a link, on what it is handed: transports to be carried on, clocks to wait on, and whoever listens.
 // What an end does is `core.ts`, which sends nothing and waits on nothing. Here each thing that happens is told
 // to it (something sent, a message arriving, a connection closing, a clock running out) and what it says is to
@@ -52,6 +53,8 @@ export interface Link {
    * is gone for good.
    */
   close(bye?: Bye): void
+  /** Closes the link. Equivalent to `close()`. */
+  [Symbol.dispose](): void
   /** How many numbers this end keeps because the other has not said it took them: a frame, or a part of one. */
   kept(): number
   /** How many frames wait to be numbered, because the other end is behind or there is no connection. */
@@ -391,6 +394,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       return register(ends, ended)
     },
     close: (bye) => { tell({ is: 'close', ...(bye ? { bye } : {}) }) },
+    [Symbol.dispose]: () => { tell({ is: 'close' }) },
     carry,
     kept: () => state.kept.length - state.keptHead,
     awaiting: () => {
@@ -430,6 +434,8 @@ export interface Accepting<Owner> {
    * to `take` after.
    */
   close(bye?: Bye): void
+  /** Closes every active session and open connection held by `accept`. Equivalent to `close()`. */
+  [Symbol.dispose](): void
 }
 
 /**
@@ -470,11 +476,13 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
     let first = true
     let closed = false
     // What a link is handed: the connection, with what arrived first handed over again.
-    const relay: Transport = {
+    const relayClose = (): void => { if (!closed) transport.close() }
+    const relay: Transport & Disposable = {
       send: (message) => transport.send(message),
       onData: (heard) => { hears.push(heard) },
       onClose: (then) => { if (closed) then(); else closes.add(then) },
-      close: () => { if (!closed) transport.close() },
+      close: relayClose,
+      [Symbol.dispose]: relayClose,
       ...(transport.waiting ? { waiting: () => transport.waiting!() } : {}),
       ...(transport.most === undefined ? {} : { most: transport.most }),
     }
@@ -570,5 +578,5 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
     closedAll = true
     for (const owner of new Set<Owner>([...sessions.keys(), ...open.keys()])) dropOwner(owner, bye)
   }
-  return { take, gone, close }
+  return { take, gone, close, [Symbol.dispose]: () => { close() } }
 }

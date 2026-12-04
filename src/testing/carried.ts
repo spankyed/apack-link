@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // Two ends of something real that carries a link, put on a schedule: what arrives at each end is put into a lane of
 // its direction, so a scenario runs over a socket, a port or a stream as it does over memory, and the schedule
 // chooses among what has arrived. What is on its way is outside the schedule, and a run waits for it.
@@ -5,7 +6,7 @@ import type { Message, Transport } from '../transport.js'
 import type { Schedule } from '@apackdev/orderings'
 
 /** Wraps two joined transports so that what crosses them is run in a lane of the schedule for each direction. */
-export function carried(schedule: Schedule, pair: readonly [Transport, Transport], names: readonly [string, string] = ['a', 'b']): [Transport, Transport] {
+export function carried(schedule: Schedule, pair: readonly [Transport, Transport], names: readonly [string, string] = ['a', 'b']): [Transport & Disposable, Transport & Disposable] {
   const sides = [0, 1].map((side) => ({
     real: pair[side]!,
     lane: { label: `${names[side]} to ${names[1 - side]}` },
@@ -15,7 +16,7 @@ export function carried(schedule: Schedule, pair: readonly [Transport, Transport
     /** Whether this side's real end has said nothing more will arrive. */
     over: false,
   }))
-  const wrap = (side: 0 | 1): Transport => {
+  const wrap = (side: 0 | 1): Transport & Disposable => {
     const here = sides[side]!
     const there = sides[1 - side]!
     const hears: Array<(message: Message) => void> = []
@@ -36,6 +37,15 @@ export function carried(schedule: Schedule, pair: readonly [Transport, Transport
       })
       for (const landed of away) landed()
     })
+    const close = (): void => {
+      if (here.closed) return
+      // Closed at once here, as the ends in memory are: the real close is heard by the other side in its turn, and
+      // the run waits for it as for a message.
+      if (!there.over) here.away.push(schedule.outside())
+      here.real.close()
+      here.closed = true
+      for (const closed of closes) closed()
+    }
     return {
       send: (message) => {
         if (here.closed || there.closed) return
@@ -46,15 +56,8 @@ export function carried(schedule: Schedule, pair: readonly [Transport, Transport
       onClose: (closed) => { closes.push(closed) },
       ...(here.real.waiting ? { waiting: () => here.real.waiting!() } : {}),
       ...(here.real.most === undefined ? {} : { most: here.real.most }),
-      close: () => {
-        if (here.closed) return
-        // Closed at once here, as the ends in memory are: the real close is heard by the other side in its turn, and
-        // the run waits for it as for a message.
-        if (!there.over) here.away.push(schedule.outside())
-        here.real.close()
-        here.closed = true
-        for (const closed of closes) closed()
-      },
+      close,
+      [Symbol.dispose]: close,
     }
   }
   return [wrap(0), wrap(1)]

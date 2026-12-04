@@ -22,6 +22,7 @@ const puppet = (refuses: (frame: Frame) => boolean = () => false) => {
       onTraffic: () => () => {},
       onEnd: (ended) => { ends.push(ended); return () => {} },
       close: (bye) => { closed.push(bye) },
+      [Symbol.dispose]: () => { closed.push(undefined) },
       kept: () => 0,
       waiting: () => 0,
       awaiting: () => () => {},

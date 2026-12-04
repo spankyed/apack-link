@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // Two ends of a link in memory whose connection can be dropped, or whose second end can restart, at any moment a
 // scenario chooses: what a link that comes back is held to.
 import { dial, listen, type Clock, type Link, type Listener, type Options } from '../link.js'
@@ -34,7 +35,7 @@ export function laneClock(schedule: Schedule, lane: Lane, options?: TaskOptions 
  * One end of a connection nobody is listening on yet: what arrives is kept, and handed over in order to whoever
  * listens first, as what was sent to a socket is to whoever accepts it.
  */
-function kept(transport: Transport): Transport {
+function kept(transport: Transport): Transport & Disposable {
   const arrived: Message[] = []
   let hears: Array<(message: Message) => void> | undefined
   const closes: Array<() => void> = []
@@ -45,6 +46,7 @@ function kept(transport: Transport): Transport {
   transport.onData((message) => { if (hears) for (const heard of hears) heard(message); else arrived.push(message) })
   // That it closed is heard after what arrived before it did, by whoever listens then.
   transport.onClose(() => { closed = true; if (hears) gone() })
+  const close = (): void => { if (shut) return; shut = true; transport.close() }
   return {
     ...transport,
     onData: (heard) => {
@@ -54,7 +56,8 @@ function kept(transport: Transport): Transport {
       if (closed) gone()
     },
     onClose: (then) => { if (closed && hears) then(); else closes.push(then) },
-    close: () => { shut = true; transport.close() },
+    close,
+    [Symbol.dispose]: close,
   }
 }
 

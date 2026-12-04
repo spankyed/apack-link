@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 export { json, type Codec } from './codec.js'
 export { asFrame, bytesOf, type Failure, type Frame, type Id, type Origin, type Sent } from './frames.js'
 export { accept, type Accepting, dial, LEAST, LINK, listen, timers, type Bye, type Clock, type Ending, type Link, type Listener, type Options, type Prepared, type Reopen, type Sending, type Size, type Traffic } from './link.js'

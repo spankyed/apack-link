@@ -62,7 +62,8 @@ export function desk(does: { tell?(to: string, event: unknown, how?: Sending): v
         const viewed: Viewed = { feature, view, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), shown, over, stopped: 0 }
         made.views.push(viewed)
         const more = does.follow?.(viewed)
-        return { stop: () => { viewed.stopped++ }, ...(more ?? {}) }
+        const stop = (): void => { viewed.stopped++ }
+        return { stop, [Symbol.dispose]: stop, ...(more ?? {}) }
       },
     },
   }

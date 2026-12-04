@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // A link carried on a stream of bytes: a Unix domain socket or a named pipe. A stream has no edges between
 // messages, so each crosses with what it is and its length before it, and is put together again where it arrives.
 //
@@ -43,7 +44,7 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
  * apart. A stream that hands over something that is not a message, or one longer than `most`, closes, and the
  * stream beneath it is let go.
  */
-export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transport {
+export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transport & Disposable {
   if (options.most !== undefined && (!Number.isSafeInteger(options.most) || options.most < 1 || options.most > LONGEST)) {
     throw new RangeError(`stream most is a whole number of bytes between 1 and ${LONGEST}`)
   }
@@ -137,6 +138,11 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
   duplex.on('close', () => closes.fire())
   // An error is followed by a close; it says nothing a close does not.
   duplex.on('error', () => {})
+  const close = (): void => {
+    if (closes.fired || closing) return
+    closing = true
+    try { duplex.end() } finally { closes.fire() }
+  }
   return {
     send: (message) => {
       if (closes.fired || closing) return
@@ -157,10 +163,7 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
     onClose: closes.add,
     most,
     waiting: () => duplex.writableLength ?? 0,
-    close: () => {
-      if (closes.fired || closing) return
-      closing = true
-      try { duplex.end() } finally { closes.fire() }
-    },
+    close,
+    [Symbol.dispose]: close,
   }
 }

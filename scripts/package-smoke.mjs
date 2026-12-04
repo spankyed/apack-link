@@ -34,21 +34,29 @@ for (const name of ['scheduledPair', 'memoryEnds', 'peers', 'hold', 'model', 'tr
   // 2. Consumer TypeScript checks: verify clean .d.ts resolution without @types/node or @types/ws.
   const tscBin = path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc')
   fs.writeFileSync(path.join(consumer, 'browser-check.ts'), `
-import { dial, join, listen, memoryPair, port, socket, timers, type HoldStall, type JoinOptions, type Prepared } from '@apackdev/link'
+import { accept, dial, join, listen, memoryPair, port, socket, timers, type HoldStall, type JoinOptions, type Prepared } from '@apackdev/link'
 
 const [left, right] = memoryPair()
-const a = dial(left, { bound: { kept: { frames: 64 }, waiting: { size: 1024 * 1024 } } })
+using a = dial(left, { bound: { kept: { frames: 64 }, waiting: { size: 1024 * 1024 } } })
 const p: Prepared = a.prepare({ kind: 'tell', to: 'x', event: 1 }, { cause: 'c' })
 const size: number = p.size
 void size
 a.send(p)
 a.send({ kind: 'tell', to: 'x', event: 2 }, { private: true })
 const opts: JoinOptions = { bound: { frames: 100 }, onStall: (s: HoldStall) => { void s.views } }
-join(listen(right), { tell: () => {}, ask: () => () => {}, follow: () => ({ stop: () => {} }) }, opts)
+using b = listen(right)
+const remote = join(b, { tell: () => {}, ask: () => () => {}, follow: () => ({ stop: () => {} }) }, opts)
+using sub = remote.follow('f', 'v', {}, () => {}, () => {})
+using listener = listen()
+using accepting = accept<string>(() => {})
+using pair0 = memoryPair()[0]
+void [sub, listener, accepting, pair0]
 void (() => {
   const ch = new MessageChannel()
-  dial(port(ch.port1))
-  dial(() => socket(new WebSocket('wss://example.invalid')), { reopen: { clock: timers } })
+  using pt = port(ch.port1)
+  using st = socket(new WebSocket('wss://example.invalid'))
+  dial(pt)
+  dial(() => st, { reopen: { clock: timers } })
 })
 `)
   fs.writeFileSync(path.join(consumer, 'tsconfig.dom.json'), JSON.stringify({

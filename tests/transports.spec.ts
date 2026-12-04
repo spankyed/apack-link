@@ -1,7 +1,9 @@
 // Transport adapter edge cases: early message buffering, close-vs-throw resilience, cross-realm ArrayBuffer, and late onClose.
 import * as vm from 'node:vm'
 import { describe, expect, it } from 'vitest'
+import { everyOrder } from '@apackdev/orderings'
 import { dial, json, listen, memoryPair, port, socket, stream, type DuplexLike, type Ending, type Message, type MessagePortLike, type WebSocketLike } from '../src/index.ts'
+import { carried, scheduledPair } from '../src/testing/index.ts'
 
 describe('port() transport hardening', () => {
   it('defers start() until first onData and buffers messages (and close sentinel) arriving before onData', () => {
@@ -214,5 +216,84 @@ describe('text that begins with U+FEFF', () => {
     const text = '﻿[1]'
     expect(() => json.decode(text)).toThrow(SyntaxError)
     expect(() => json.decode(new TextEncoder().encode(text))).toThrow(SyntaxError)
+  })
+})
+
+describe('transport Symbol.dispose (using)', () => {
+  it('closes memoryPair, socket, port, stream, scheduledPair, and carried on scope exit, idempotently', async () => {
+    // memoryPair
+    let closedMem = 0
+    {
+      using pair0 = memoryPair()[0]
+      pair0.onClose(() => { closedMem++ })
+      pair0[Symbol.dispose]()
+    }
+    expect(closedMem).toBe(1)
+
+    // socket
+    let wsClosed = 0
+    const fakeWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      binaryType: '',
+      send: () => {},
+      close: () => { wsClosed++; fakeWs.readyState = 3 },
+      addEventListener: () => {},
+    }
+    let sockClosed = 0
+    {
+      using sock = socket(fakeWs)
+      sock.onClose(() => { sockClosed++ })
+    }
+    expect([wsClosed, sockClosed]).toEqual([1, 1])
+
+    // port
+    let portClosed = 0
+    let postedNull = 0
+    const fakePort = {
+      postMessage: (m: unknown) => { if (m === null) postedNull++ },
+      close: () => { portClosed++ },
+      addEventListener: () => {},
+    }
+    {
+      using p = port(fakePort as never)
+      p.close()
+    }
+    expect([postedNull, portClosed]).toEqual([1, 1])
+
+    // stream
+    let streamEnded = 0
+    const fakeDuplex: DuplexLike = {
+      write: () => {},
+      end: () => { streamEnded++ },
+      on: () => {},
+    }
+    {
+      using s = stream(fakeDuplex)
+      s[Symbol.dispose]()
+    }
+    expect(streamEnded).toBe(1)
+
+    // scheduledPair (untracked & tracked) and carried
+    await everyOrder((schedule) => {
+      let c1 = 0
+      let c2 = 0
+      let c3 = 0
+      {
+        using sp = scheduledPair(schedule)[0]
+        sp.onClose(() => { c1++ })
+      }
+      {
+        using spt = scheduledPair(schedule, ['x', 'y'], { tracked: true })[0]
+        spt.onClose(() => { c2++ })
+      }
+      {
+        using car = carried(schedule, memoryPair())[0]
+        car.onClose(() => { c3++ })
+      }
+      return () => {
+        expect([c1, c2, c3]).toEqual([1, 1, 1])
+      }
+    })
   })
 })
