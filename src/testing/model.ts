@@ -199,12 +199,12 @@ export function model(options: ModelOptions = {}): Model {
       link.onEnd((ending) => ended(end, ending))
       /** What each frame prepared was, as it crosses, and what caused and originated it, until it is sent. */
       const prepared = new WeakMap<Prepared, { readonly frame: Frame; readonly cause?: string; readonly origin?: Origin }>()
-      const copyOrigin = (origin: Origin): Origin => ({
+      const copyOrigin = (origin: Origin): Origin => codec.decode(codec.encode({
         from: origin.from,
-        ...(origin.step === undefined ? {} : { step: origin.step }),
-        ...(origin.opId === undefined ? {} : { opId: origin.opId }),
+        ...(origin.step === undefined ? {} : { step: origin.step === 0 ? 0 : origin.step }),
+        ...(origin.opId === undefined ? {} : { opId: origin.opId === 0 ? 0 : origin.opId }),
         ...(origin.ref === undefined ? {} : { ref: origin.ref }),
-      })
+      })) as Origin
       const noted = (frame: Frame, cause: string | undefined, origin: Origin | undefined): { readonly frame: Frame; readonly cause?: string; readonly origin?: Origin } => ({
         frame: crossed(frame),
         ...(cause === undefined ? {} : { cause }),

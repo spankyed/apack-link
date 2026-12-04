@@ -192,8 +192,10 @@ describe('what the model lets pass', () => {
     mutable.from = 'mutated'
     a.send(ready)
     a.send(tell('direct'), { origin: { from: 'win-1', step: 2 } })
+    a.send(tell('negzero'), { origin: { from: 'win-1', step: -0, opId: -0 } })
     right.hand(tell('prep'), 'c1', { from: 'win-1', step: 1, opId: 2, ref: 'panel' })
     right.hand(tell('direct'), undefined, { from: 'win-1', step: 2 })
+    right.hand(tell('negzero'), undefined, { from: 'win-1', step: 0, opId: 0 })
     held.check()
   })
 })

@@ -173,14 +173,14 @@ export const firstOf = (codec: Codec, message: Message, limit = Number.POSITIVE_
 /** A link a little behind sends at once; one far behind lets a view's results be overtaken; one past it ends. */
 const KEPT: Size = { frames: 1024, size: 16 * 1024 * 1024 }
 const WAITING: Size = { frames: 16384, size: 64 * 1024 * 1024 }
-/** How many bytes one frame and its cause may be, unless given. */
+/** How many bytes one frame and its cause and origin may be, unless given. */
 const FRAME = 64 * 1024 * 1024
 /** The least `bound.frame` may be: more than anything a peer says in place of what could not be sent. */
 const SMALLEST = 1024
 /**
  * How many bytes a codec puts around a frame or a part of one where a link numbers it, beside the frame and what
- * caused it, at the most: around a first part that is private and has a cause, which has every name there is, with
- * each of its three numbers the longest a count is.
+ * caused and originated it, at the most: around a first part that is private and has a cause and origin, which has
+ * every name there is, with each of its three numbers the longest a count is.
  */
 export function around(codec: Codec): number {
   const count = codec.encode(Number.MAX_SAFE_INTEGER)
@@ -234,7 +234,7 @@ export interface Setup {
   readonly mark: Size
   /** How much may wait to be numbered. */
   readonly bound: Size
-  /** How many bytes one frame and its cause may be. */
+  /** How many bytes one frame and its cause and origin may be. */
   readonly largest: number
   /** How long a connection may be quiet while this end is owed something, where it is watched. */
   readonly window?: number
@@ -346,8 +346,8 @@ export const isOrigin = (value: unknown): value is Origin =>
 
 const copyOrigin = (origin: Origin): Origin => ({
   from: origin.from,
-  ...(origin.step === undefined ? {} : { step: origin.step }),
-  ...(origin.opId === undefined ? {} : { opId: origin.opId }),
+  ...(origin.step === undefined ? {} : { step: origin.step === 0 ? 0 : origin.step }),
+  ...(origin.opId === undefined ? {} : { opId: origin.opId === 0 ? 0 : origin.opId }),
   ...(origin.ref === undefined ? {} : { ref: origin.ref }),
 })
 
@@ -399,11 +399,13 @@ export function ready(set: Setup, frame: Frame, how: Sending): Ready {
   try { encoded = set.codec.encode(valid) } catch { throw new TypeError('A frame could not be put into text') }
   const frameSize = sizeOf(encoded)
   if (how.cause !== undefined && how.cause.length > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
-  const causeSize = how.cause === undefined ? 0 : sizeOf(set.codec.encode(how.cause))
+  let causeSize: number
+  try { causeSize = how.cause === undefined ? 0 : sizeOf(set.codec.encode(how.cause)) } catch { throw new TypeError('A frame could not be put into text') }
   if (causeSize > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
   if (how.origin !== undefined && how.origin.from.length + (how.origin.ref?.length ?? 0) > ORIGIN) throw new RangeError('What originated a frame is longer than may be said')
   const originCopy = how.origin === undefined ? undefined : copyOrigin(how.origin)
-  const originSize = originCopy === undefined ? 0 : sizeOf(set.codec.encode(originCopy))
+  let originSize: number
+  try { originSize = originCopy === undefined ? 0 : sizeOf(set.codec.encode(originCopy)) } catch { throw new TypeError('A frame could not be put into text') }
   if (originSize > ORIGIN) throw new RangeError('What originated a frame is longer than may be said')
   const metaSize = causeSize + originSize
   const size = frameSize + metaSize

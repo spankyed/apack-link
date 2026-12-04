@@ -313,6 +313,25 @@ describe('wire origin metadata', () => {
     expect(() => ready(trackedSet, frame, { origin: { from: 'x'.repeat(300) } })).toThrow(RangeError)
     expect(originEncodeCalls).toBe(0)
 
+    // A custom codec throwing while encoding cause or origin throws a sanitized TypeError (never leaking codec details).
+    const metaThrowCodec = {
+      ...json,
+      encode: (value: unknown) => {
+        if (value === 'secret-cause' || (typeof value === 'object' && value !== null && 'from' in value)) {
+          throw new Error('codec leaked secret-cause')
+        }
+        return json.encode(value)
+      },
+    }
+    const metaThrowSet = setup({ role: 'dials', connections: 'one', session: 'a', codec: metaThrowCodec })
+    expect(() => ready(metaThrowSet, frame, { cause: 'secret-cause' })).toThrow(/^A frame could not be put into text$/)
+    expect(() => ready(metaThrowSet, frame, { origin: { from: 's1' } })).toThrow(/^A frame could not be put into text$/)
+
+    // Negative zero counts normalize to +0 when copied.
+    const negZero = ready(set, frame, { origin: { from: 'win-1', step: -0, opId: -0 } })
+    expect(Object.is(negZero.about.origin?.step, 0)).toBe(true)
+    expect(Object.is(negZero.about.origin?.opId, 0)).toBe(true)
+
     const mutable = { from: 'win-1', step: 3, opId: 7, ref: 'panel' }
     const prepared = ready(set, frame, { cause: 'trace', origin: mutable })
     mutable.from = 'mutated'
