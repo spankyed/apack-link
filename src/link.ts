@@ -8,19 +8,19 @@
 //
 // What a listener throws is never the link's. Every listener is still called and every frame of a batch still
 // taken, and what was thrown is handed to `thrown`, or thrown again in a turn of its own.
-import { core, firstOf, isHello, isObject, LEAST, LINK, rawLimitOf, ready, setup, start, type Bye, type Effect, type Ending, type Event, type Hello, type Lost, type Ready, type Sending, type Size, type Traffic } from './core.js'
+import { core, firstOf, isHello, isObject, LEAST, LINK, rawLimitOf, ready, setup, start, type Bye, type Effect, type Ending, type Event, type Hello, type Lost, type Origin, type Ready, type Sending, type Size, type Traffic } from './core.js'
 import { json, type Codec } from './codec.js'
 import type { Frame } from './frames.js'
 import { once, type Message, type Transport } from './transport.js'
 
-export { LEAST, LINK, type Bye, type Ending, type Sending, type Size, type Traffic } from './core.js'
+export { LEAST, LINK, type Bye, type Ending, type Origin, type Sending, type Size, type Traffic } from './core.js'
 
 export interface Link {
   /**
    * Sends a frame, or one this link prepared. Throws if the frame cannot be sent, having sent nothing and taken no
-   * number: that one frame is refused, and the link goes on. A `TypeError` for one that cannot be encoded,
-   * and a `RangeError` for one larger, with its cause, than `bound.frame`, or whose cause is longer than 1024
-   * bytes. While there is no connection it waits,
+   * number: that one frame is refused, and the link goes on. A `TypeError` for one that cannot be encoded or has
+   * invalid metadata, and a `RangeError` for one larger, with its cause and origin, than `bound.frame`, whose cause is
+   * longer than 1024 bytes, or whose origin is longer than 256 bytes. While there is no connection it waits,
    * and leaves on the next. After the link has closed it sends nothing.
    */
   send(frame: Frame, how?: Sending): void
@@ -32,11 +32,11 @@ export interface Link {
    */
   prepare(frame: Frame, how?: Sending): Prepared
   /**
-   * Called with each frame the other end sent, in the order it sent them, once each, with what caused it. One that
-   * throws stops nothing: the others are called, the frames after it are taken, and what it threw goes to `thrown`.
-   * Returns what stops calling it.
+   * Called with each frame the other end sent, in the order it sent them, once each, with what caused and originated
+   * it. One that throws stops nothing: the others are called, the frames after it are taken, and what it threw goes
+   * to `thrown`. Returns what stops calling it.
    */
-  onFrame(heard: (frame: Frame, cause?: string) => void): () => void
+  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin) => void): () => void
   /** Called with each frame as it is numbered to go out and as it is taken in, as a tap sees it. Returns what stops calling it. */
   onTraffic(seen: (traffic: Traffic) => void): () => void
   /** Called once, when the link has closed, with why. One that throws does not keep the others from being called. Returns what stops calling it. */
@@ -79,7 +79,7 @@ export interface Listener extends Link {
 
 declare const PREPARED: unique symbol
 
-/** A frame encoded by a link, to be sent by it later: what `prepare` returns. It says the frame's kind and encoded byte size (including cause), and nothing else. */
+/** A frame encoded by a link, to be sent by it later: what `prepare` returns. It says the frame's kind and encoded byte size (including cause and origin), and nothing else. */
 export interface Prepared {
   readonly [PREPARED]: true
   readonly prepared: Frame['kind']
@@ -92,7 +92,7 @@ export interface Options {
   /**
    * `kept`: how much sent and not yet taken there may be before a link stops numbering what is sent, counted as
    * well against what the transport says it has not yet written. `waiting`: how much may wait to be numbered
-   * before the link ends `overrun`. `frame`: how many bytes one frame and its cause may be, past which it is
+   * before the link ends `overrun`. `frame`: how many bytes one frame and its cause and origin may be, past which it is
    * refused where it is sent; 64 MiB unless given, and 1024 at least.
    */
   bound?: { readonly kept?: Partial<Size>; readonly waiting?: Partial<Size>; readonly frame?: number }
@@ -228,7 +228,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       after?.()
     }
   }
-  const hears: Array<Registered<(frame: Frame, cause?: string) => void>> = []
+  const hears: Array<Registered<(frame: Frame, cause?: string, origin?: Origin) => void>> = []
   const taps: Array<Registered<(traffic: Traffic) => void>> = []
   const ends: Array<Registered<(ending: Ending) => void>> = []
   /** Each connection the end may still say something of, by the number it was told to the end with. */
@@ -317,7 +317,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       }
       case 'hand':
         if (effect.traffic) tap(effect.traffic)
-        for (const entry of [...hears]) if (entry.active) try { entry.fn(effect.frame, effect.cause) } catch (error) { report(error) }
+        for (const entry of [...hears]) if (entry.active) try { entry.fn(effect.frame, effect.cause, effect.origin) } catch (error) { report(error) }
         return
       case 'traffic':
         tap(effect.traffic)

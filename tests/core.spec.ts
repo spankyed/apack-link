@@ -213,15 +213,15 @@ describe('a step', () => {
 
 describe('what is around a frame', () => {
   const codecs = [['JSON', json], ['msgpack', msgpack]] as const
-  /** What a link counts on being around a thing numbered: all of the least it is carried on but a part, a cause and the batch's two. */
-  const counted = LEAST - 16 - 1024 - 2
+  /** What a link counts on being around a thing numbered: all of the least it is carried on but a part, a cause, an origin and the batch's two. */
+  const counted = LEAST - 16 - 1024 - 256 - 2
 
-  it('is, in JSON, a first part that is private and has a cause, with three numbers as long as a count is: 102 bytes', () => {
+  it('is, in JSON, a first part that is private and has a cause and an origin, with three numbers as long as a count is: 112 bytes', () => {
     const count = Number.MAX_SAFE_INTEGER
-    const longest = JSON.stringify({ seq: count, part: count, of: count, data: '', cause: '', private: true })
-    expect(around(json)).toBe(longest.length - 4)
-    expect(around(json)).toBe(102)
-    expect(counted).toBe(102)
+    const longest = JSON.stringify({ seq: count, part: count, of: count, data: '', cause: '', origin: '', private: true })
+    expect(around(json)).toBe(longest.length - 6)
+    expect(around(json)).toBe(112)
+    expect(counted).toBe(112)
   })
 
   it('is no more in msgpack, and an end is not set with a codec that puts more', () => {
@@ -263,7 +263,8 @@ describe('what is around a frame', () => {
       const written: number[] = []
       for (let sent = 0; sent < 3; sent++) {
         const cause = random(3) ? 'c'.repeat(random(4) ? random(1022) : 1021) : undefined
-        const one = ready(set, { kind: 'tell', to: 'x', event: text(random(2) ? 40 : 4000) }, { ...(cause === undefined ? {} : { cause }), ...(random(2) ? { private: true } : {}) })
+        const origin = random(3) ? { from: 's'.repeat(1 + (random(4) ? random(215) : 215)), step: random(100), opId: random(50) } : undefined
+        const one = ready(set, { kind: 'tell', to: 'x', event: text(random(2) ? 40 : 4000) }, { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), ...(random(2) ? { private: true } : {}) })
         step(state, { is: 'send', one, backlog: 0 })
       }
       for (const effect of step(state, { is: 'turn', on: 1 })) if (effect.do === 'write') written.push(...effect.messages.map(sizeOf))
@@ -272,8 +273,10 @@ describe('what is around a frame', () => {
       expect(Math.max(...written)).toBeLessThanOrEqual(takes)
       for (let at = state.keptHead; at < state.kept.length; at++) {
         const unit = state.kept[at]!
-        const said = codec.decode(unit.encoded) as { frame?: unknown; data?: unknown; cause?: string }
-        const held = sizeOf(codec.encode('frame' in said ? said.frame : said.data)) + (said.cause === undefined ? 0 : sizeOf(codec.encode(said.cause)))
+        const said = codec.decode(unit.encoded) as { frame?: unknown; data?: unknown; cause?: string; origin?: unknown }
+        const held = sizeOf(codec.encode('frame' in said ? said.frame : said.data))
+          + (said.cause === undefined ? 0 : sizeOf(codec.encode(said.cause)))
+          + (said.origin === undefined ? 0 : sizeOf(codec.encode(said.origin)))
         expect(unit.size - held).toBeLessThanOrEqual(counted)
         expect(unit.size + 2).toBeLessThanOrEqual(takes)
         longest = Math.max(longest, unit.size + 2 - takes)
@@ -281,5 +284,155 @@ describe('what is around a frame', () => {
     }
     // And the room is used: something numbered came within a few bytes of all that is taken.
     expect(longest).toBeGreaterThan(-40)
+  })
+})
+
+describe('wire origin metadata', () => {
+  it('validates origin synchronously in ready() before numbering and copies it to isolate later mutations', () => {
+    const set = setup({ role: 'dials', connections: 'one', session: 'a' })
+    const frame = { kind: 'tell', to: 'x', event: 'hi' } as const
+    expect(() => ready(set, frame, { origin: { from: '' } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', ref: '' } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', ref: 123 as never } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', step: -1 } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', step: Number.MAX_SAFE_INTEGER + 1 } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', opId: 1.5 } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', opId: Number.MAX_SAFE_INTEGER + 1 } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', extra: true } as never })).toThrow(TypeError)
+    // Exact 256-byte boundary passes (`{"from":"` + 245 chars + `"}` = 256 bytes); 257+ throws RangeError.
+    expect(() => ready(set, frame, { origin: { from: 'x'.repeat(245) } })).not.toThrow()
+    expect(() => ready(set, frame, { origin: { from: 'x'.repeat(246) } })).toThrow(RangeError)
+    expect(() => ready(set, frame, { origin: { from: 'x'.repeat(1020) } })).toThrow(RangeError)
+    // Multi-byte UTF-8: 85 `€` chars pass `.length <= 256` (85) but encode to 255 + 11 = 266 UTF-8 bytes > 256.
+    expect(() => ready(set, frame, { origin: { from: '€'.repeat(85) } })).toThrow(RangeError)
+
+    // Pre-encode length guard rejects huge strings before calling codec.encode on origin, and valid origins are encoded once.
+    let originEncodeCalls = 0
+    const trackedCodec = {
+      ...json,
+      encode: (value: unknown) => {
+        if (typeof value === 'object' && value !== null && 'from' in value) originEncodeCalls++
+        return json.encode(value)
+      },
+    }
+    const trackedSet = setup({ role: 'dials', connections: 'one', session: 'a', codec: trackedCodec })
+    expect(() => ready(trackedSet, frame, { origin: { from: 'x'.repeat(300) } })).toThrow(RangeError)
+    expect(originEncodeCalls).toBe(0)
+    const trackedStep = core(trackedSet)
+    const trackedState = start()
+    trackedStep(trackedState, { is: 'carry', on: 1 })
+    const encodedOnce = ready(trackedSet, frame, { origin: { from: 'win-1', step: 1 } })
+    trackedStep(trackedState, { is: 'send', one: encodedOnce, backlog: 0 })
+    expect(originEncodeCalls).toBe(1)
+
+    // Each `how` and `origin` own-property is read at most once (no getter TOCTOU between validation, encode, and tap).
+    expect(() => ready(set, frame, null as never)).toThrow(TypeError)
+    let causeReads = 0
+    let originSlotReads = 0
+    let privateReads = 0
+    let fromReads = 0
+    let refReads = 0
+    const hostileOrigin = {
+      get from() { return ++fromReads === 1 ? 'win-1' : 'x'.repeat(500) },
+      get ref() { return ++refReads === 1 ? 'panel' : '' },
+    }
+    const hostileHow = {
+      get cause() { return ++causeReads === 1 ? 'ok-cause' : 'x'.repeat(2000) },
+      get origin() { return ++originSlotReads === 1 ? hostileOrigin : undefined },
+      get private() { return ++privateReads === 1 },
+    }
+    const fromHostile = ready(set, frame, hostileHow)
+    expect([causeReads, originSlotReads, privateReads, fromReads, refReads]).toEqual([1, 1, 1, 1, 1])
+    expect(fromHostile.about.cause).toBe('ok-cause')
+    expect(fromHostile.encodedCause).toBe(JSON.stringify('ok-cause'))
+    expect(fromHostile.about.origin).toEqual({ from: 'win-1', ref: 'panel' })
+    expect(Object.isFrozen(fromHostile.about.origin)).toBe(true)
+    expect(fromHostile.about.private).toBe(true)
+
+    // A custom codec throwing while encoding cause or origin throws a sanitized TypeError (never leaking codec details).
+    const metaThrowCodec = {
+      ...json,
+      encode: (value: unknown) => {
+        if (value === 'secret-cause' || (typeof value === 'object' && value !== null && 'from' in value)) {
+          throw new Error('codec leaked secret-cause')
+        }
+        return json.encode(value)
+      },
+    }
+    const metaThrowSet = setup({ role: 'dials', connections: 'one', session: 'a', codec: metaThrowCodec })
+    expect(() => ready(metaThrowSet, frame, { cause: 'secret-cause' })).toThrow(/^A frame could not be put into text$/)
+    expect(() => ready(metaThrowSet, frame, { origin: { from: 's1' } })).toThrow(/^A frame could not be put into text$/)
+
+    // Negative zero counts normalize to +0 when copied.
+    const negZero = ready(set, frame, { origin: { from: 'win-1', step: -0, opId: -0 } })
+    expect(Object.is(negZero.about.origin?.step, 0)).toBe(true)
+    expect(Object.is(negZero.about.origin?.opId, 0)).toBe(true)
+
+    const mutable = { from: 'win-1', step: 3, opId: 7, ref: 'panel' }
+    const prepared = ready(set, frame, { cause: 'trace', origin: mutable })
+    mutable.from = 'mutated'
+    expect(prepared.about.origin).toEqual({ from: 'win-1', step: 3, opId: 7, ref: 'panel' })
+    expect(prepared.about.cause).toBe('trace')
+  })
+
+  it('rejects malformed or oversized inbound origin, broken codec encode, and continuation-part origin as not a frame', () => {
+    const bad = [
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: '' } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', ref: '' } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', ref: 123 } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', step: Number.MAX_SAFE_INTEGER + 1 } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', opId: Number.MAX_SAFE_INTEGER + 1 } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', extra: 1 } }]),
+      '[{"seq":1,"frame":{"kind":"tell","to":"x","event":1},"origin":{"from":"s1","__proto__":{"polluted":true}}}]',
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: '€'.repeat(85) } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 'x'.repeat(246) } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 'x'.repeat(1020) } }]),
+    ]
+    const greet = JSON.stringify([{ link: 1, session: 'b', taken: 0 }])
+    for (const message of bad) {
+      const set = setup({ role: 'dials', connections: 'one', session: 'a' })
+      const step = core(set)
+      const state = start()
+      step(state, { is: 'carry', on: 1 })
+      step(state, { is: 'data', on: 1, message: greet, backlog: 0 })
+      const effects = step(state, { is: 'data', on: 1, message, backlog: 0 })
+      expect(effects.some((e) => e.do === 'ended' && e.ending.why === 'not a frame')).toBe(true)
+    }
+
+    // A custom codec throwing while measuring inbound origin ends the link `not a frame` instead of escaping step().
+    const throwingCodec = {
+      ...json,
+      encode: (value: unknown) => {
+        if (typeof value === 'object' && value !== null && 'from' in value) throw new TypeError('cannot encode origin')
+        return json.encode(value)
+      },
+    }
+    const throwSet = setup({ role: 'dials', connections: 'one', session: 'a', codec: throwingCodec })
+    const throwStep = core(throwSet)
+    const throwState = start()
+    throwStep(throwState, { is: 'carry', on: 1 })
+    throwStep(throwState, { is: 'data', on: 1, message: greet, backlog: 0 })
+    const throwEffects = throwStep(throwState, { is: 'data', on: 1, message: JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1' } }]), backlog: 0 })
+    expect(throwEffects.some((e) => e.do === 'ended' && e.ending.why === 'not a frame')).toBe(true)
+
+    // Continuation parts carrying origin/cause are rejected before calling codec.encode on metadata.
+    let contMetaEncodes = 0
+    const contCodec = {
+      ...json,
+      encode: (value: unknown) => {
+        if (value === 'bad-cont' || (typeof value === 'object' && value !== null && 'from' in value)) contMetaEncodes++
+        return json.encode(value)
+      },
+    }
+    const set = setup({ role: 'dials', connections: 'one', session: 'a', codec: contCodec })
+    const step = core(set)
+    const state = start()
+    step(state, { is: 'carry', on: 1 })
+    step(state, { is: 'data', on: 1, message: greet, backlog: 0 })
+    step(state, { is: 'data', on: 1, message: JSON.stringify([{ seq: 1, part: 0, of: 2, data: '{"kind":"tell",', origin: { from: 's1', step: 1 } }]), backlog: 0 })
+    contMetaEncodes = 0
+    const effects = step(state, { is: 'data', on: 1, message: JSON.stringify([{ seq: 2, part: 1, of: 2, data: '"to":"x","event":1}', cause: 'bad-cont', origin: { from: 's1', step: 1 } }]), backlog: 0 })
+    expect(effects.some((e) => e.do === 'ended' && e.ending.why === 'not a frame')).toBe(true)
+    expect(contMetaEncodes).toBe(0)
   })
 })

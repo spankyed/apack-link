@@ -279,8 +279,8 @@ json: Codec
 ### `LEAST`
 
 The shortest message a link is carried on at all: one that holds the shortest part there is, the longest cause
-there may be beside it, what is put around them, and the batch's own two. On anything that takes this, and on
-an end that says it does, a link cuts what it sends to fit.
+and origin there may be beside it, what is put around them, and the batch's own two. On anything that takes this,
+and on an end that says it does, a link cuts what it sends to fit.
 
 ```ts
 LEAST: number
@@ -292,9 +292,9 @@ LEAST: number
 interface Link {
   /**
    * Sends a frame, or one this link prepared. Throws if the frame cannot be sent, having sent nothing and taken no
-   * number: that one frame is refused, and the link goes on. A `TypeError` for one that cannot be encoded,
-   * and a `RangeError` for one larger, with its cause, than `bound.frame`, or whose cause is longer than 1024
-   * bytes. While there is no connection it waits,
+   * number: that one frame is refused, and the link goes on. A `TypeError` for one that cannot be encoded or has
+   * invalid metadata, and a `RangeError` for one larger, with its cause and origin, than `bound.frame`, whose cause is
+   * longer than 1024 bytes, or whose origin is longer than 256 bytes. While there is no connection it waits,
    * and leaves on the next. After the link has closed it sends nothing.
    */
   send(frame: Frame, how?: Sending): void
@@ -306,11 +306,11 @@ interface Link {
    */
   prepare(frame: Frame, how?: Sending): Prepared
   /**
-   * Called with each frame the other end sent, in the order it sent them, once each, with what caused it. One that
-   * throws stops nothing: the others are called, the frames after it are taken, and what it threw goes to `thrown`.
-   * Returns what stops calling it.
+   * Called with each frame the other end sent, in the order it sent them, once each, with what caused and originated
+   * it. One that throws stops nothing: the others are called, the frames after it are taken, and what it threw goes
+   * to `thrown`. Returns what stops calling it.
    */
-  onFrame(heard: (frame: Frame, cause?: string) => void): () => void
+  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin) => void): () => void
   /** Called with each frame as it is numbered to go out and as it is taken in, as a tap sees it. Returns what stops calling it. */
   onTraffic(seen: (traffic: Traffic) => void): () => void
   /** Called once, when the link has closed, with why. One that throws does not keep the others from being called. Returns what stops calling it. */
@@ -411,7 +411,7 @@ interface Options {
   /**
    * `kept`: how much sent and not yet taken there may be before a link stops numbering what is sent, counted as
    * well against what the transport says it has not yet written. `waiting`: how much may wait to be numbered
-   * before the link ends `overrun`. `frame`: how many bytes one frame and its cause may be, past which it is
+   * before the link ends `overrun`. `frame`: how many bytes one frame and its cause and origin may be, past which it is
    * refused where it is sent; 64 MiB unless given, and 1024 at least.
    */
   bound?: { readonly kept?: Partial<Size>; readonly waiting?: Partial<Size>; readonly frame?: number }
@@ -438,6 +438,27 @@ interface Options {
    * less, a part is as much shorter as fits: nothing has to be set to match.
    */
   part?: number
+}
+```
+
+### `Origin`
+
+Structured, payload-free sender and correlation metadata carried alongside a numbered frame, independent of `cause`,
+up to 256 encoded bytes:
+- `from`: opaque sender identity (system id or host-assigned sender token; non-empty string).
+- `step`: sender step number that emitted this frame (non-negative safe integer), when emitted by a state kernel.
+- `opId`: sender's local operation id (non-negative safe integer), for correlating asks, progress, answers, and follows.
+- `ref`: optional sender state ref for native host attribution (non-empty string).
+
+`origin` is peer-supplied and unauthenticated: hosts must not rely on `origin.from` for authorization, and forwarding
+an inbound `how` object carries the remote `origin` through unless replaced or omitted.
+
+```ts
+interface Origin {
+  readonly from: string
+  readonly step?: number
+  readonly opId?: number
+  readonly ref?: string
 }
 ```
 
@@ -489,7 +510,7 @@ interface Port {
 
 ### `Prepared`
 
-A frame encoded by a link, to be sent by it later: what `prepare` returns. It says the frame's kind and encoded byte size (including cause), and nothing else.
+A frame encoded by a link, to be sent by it later: what `prepare` returns. It says the frame's kind and encoded byte size (including cause and origin), and nothing else.
 
 ```ts
 interface Prepared {
@@ -513,11 +534,11 @@ interface Reopen { readonly clock: Clock; readonly first?: number; readonly most
 
 ### `Sending`
 
-How a frame is sent: what caused it, a short text the kernel makes and a link never reads, 1024 bytes at most as
-it crosses; and whether it is private.
+How a frame is sent: what caused it (`cause`, a short text up to 1024 encoded bytes), structured sender/correlation
+metadata (`origin`, up to 256 encoded bytes), and whether it is private.
 
 ```ts
-interface Sending { readonly cause?: string; readonly private?: boolean }
+interface Sending { readonly cause?: string; readonly origin?: Origin; readonly private?: boolean }
 ```
 
 ### `Sent`
@@ -531,6 +552,8 @@ interface Sent {
   readonly frame: Frame
   /** What caused it: a short text the kernel makes, passed on and never read. */
   readonly cause?: string
+  /** Structured, payload-free sender and correlation metadata, passed on independently of `cause`, 256 bytes at most. */
+  readonly origin?: Origin
   /** A tap at either end is told only that it crossed, and its size. */
   readonly private?: true
 }
@@ -613,9 +636,10 @@ type Traffic =
     readonly kind: Frame['kind']
     readonly id?: number
     readonly name?: string
-    /** How many bytes it is as it crosses, numbered, with its cause: for a frame in parts, all of its parts. */
+    /** How many bytes it is as it crosses, numbered, with its cause and origin: for a frame in parts, all of its parts. */
     readonly size: number
     readonly cause?: string
+    readonly origin?: Origin
   }
   | { readonly direction: 'out' | 'in'; readonly seq: number; readonly private: true; readonly size: number }
 ```
@@ -674,6 +698,7 @@ interface Asked {
   readonly name: string
   readonly args: unknown
   readonly cause?: string
+  readonly origin?: Origin
   heard(update: unknown, how?: Sending): void
   ended(outcome: Outcome, how?: Sending): void
   /** How many times it was told whoever asked has gone. */
@@ -723,7 +748,7 @@ desk(does?: { tell?(to: string, event: unknown, how?: Sending): void; ask?(asked
 ```ts
 interface Desk {
   readonly port: Port
-  readonly told: Array<{ to: string; event: unknown; cause?: string }>
+  readonly told: Array<{ to: string; event: unknown; cause?: string; origin?: Origin }>
   readonly asks: Asked[]
   readonly views: Viewed[]
 }
@@ -995,6 +1020,7 @@ interface Viewed {
   readonly view: string
   readonly args: unknown
   readonly cause?: string
+  readonly origin?: Origin
   shown(update: unknown, how?: Sending): void
   over(failure: Failure, how?: Sending): void
   /** How many times it was stopped. */

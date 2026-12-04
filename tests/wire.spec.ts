@@ -52,7 +52,7 @@ it('is what docs/wire.md records, text for text', async () => {
   }, { there: { window: 30_000, clock }, reopen: { clock: soon }, part: 120, bound: { frame: 2048 } })
 
   // Each frame the window's end says, one caused and one private.
-  window.send({ kind: 'tell', to: 'threads', event: { clicked: 'new' } }, { cause: 'click' })
+  window.send({ kind: 'tell', to: 'threads', event: { clicked: 'new' } }, { cause: 'click', origin: { from: 'win-1', step: 1, ref: 'panel' } })
   window.send({ kind: 'ask', id: 1, to: 'threads', name: 'CREATE', args: { topic: 'one' } })
   window.send({ kind: 'follow', id: 1, feature: 'threads', view: 'list', args: null }, { private: true })
   await settle()

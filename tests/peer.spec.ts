@@ -1,6 +1,6 @@
 // Peer hold bounds, stall recovery, caughtUp ordering and error isolation, and join invariants.
 import { describe, expect, it } from 'vitest'
-import { dial, join, listen, memoryPair, type Ending, type HoldStall, type Outcome } from '../src/index.ts'
+import { dial, join, listen, memoryPair, type Ending, type HoldStall, type Outcome, type Traffic } from '../src/index.ts'
 import { asking, desk, watching } from '../src/testing/index.ts'
 
 const turn = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve) })
@@ -328,6 +328,129 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     expect(received[0]).toBe(0)
     expect(received[total - 1]).toBe(total - 1)
     for (let i = 0; i < total; i++) expect(received[i]).toBe(i)
+    view.stop()
+  })
+
+  it('round-trips origin alongside cause across tell, ask/progress/answer, follow/shown/over, chunked frames, and hold', async () => {
+    const [left, right] = memoryPair()
+    const a = dial(left, { part: 64 })
+    const b = listen(right, { part: 64 })
+    const trafficA: Traffic[] = []
+    const trafficB: Traffic[] = []
+    a.onTraffic((t) => { trafficA.push(t) })
+    b.onTraffic((t) => { trafficB.push(t) })
+
+    const gotTell: unknown[] = []
+    const gotAsk: unknown[] = []
+    const gotFollow: unknown[] = []
+    const releaseViews: Array<() => void> = []
+
+    const toBackend = join(a, desk().port)
+    const backendDesk = desk({
+      tell: (_to, _event, how) => { gotTell.push(how) },
+      ask: (asked) => {
+        gotAsk.push({ ...(asked.cause === undefined ? {} : { cause: asked.cause }), ...(asked.origin === undefined ? {} : { origin: asked.origin }) })
+        asked.heard('p1', { cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } })
+        asked.ended({ ok: true, value: 'done' }, { origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } })
+      },
+      follow: (viewed) => {
+        gotFollow.push({ ...(viewed.cause === undefined ? {} : { cause: viewed.cause }), ...(viewed.origin === undefined ? {} : { origin: viewed.origin }) })
+        if (viewed.view === 'missing') {
+          viewed.over({ kind: 'gone', message: 'no view' }, { cause: 'c-over', origin: { from: 'be-1', step: 13, opId: 4, ref: 'svc' } })
+          return
+        }
+        viewed.shown('v1', { origin: { from: 'be-1', step: 12, opId: 3, ref: 'svc' } })
+        return { caughtUp: (then) => { releaseViews.push(then) } }
+      },
+    })
+    join(b, backendDesk.port)
+
+    const shownHow: unknown[] = []
+    const overHow: unknown[] = []
+    const view = toBackend.follow(
+      'f',
+      'v',
+      {},
+      (_u, how) => { shownHow.push(how) },
+      () => {},
+      { origin: { from: 'win-1', step: 1, opId: 1, ref: 'panel' } },
+    )
+    toBackend.follow(
+      'f',
+      'missing',
+      {},
+      () => {},
+      (_failure, how) => { overHow.push(how) },
+      { origin: { from: 'win-1', step: 5, opId: 5, ref: 'panel' } },
+    )
+    // Whole frame with both cause and origin, plus chunked frame (> 64 bytes) with origin.
+    toBackend.tell('svc', { type: 'PING' }, { cause: 'traceparent', origin: { from: 'win-1', step: 2, ref: 'panel' } })
+    toBackend.tell('svc', { type: 'BIG', pad: 'x'.repeat(200) }, { origin: { from: 'win-1', step: 3, ref: 'panel' } })
+
+    const progHow: unknown[] = []
+    const endHow: unknown[] = []
+    toBackend.ask(
+      'svc',
+      'DO',
+      {},
+      (_u, how) => { progHow.push(how) },
+      (_o, how) => { endHow.push(how) },
+      { cause: 'ask-cause', origin: { from: 'win-1', step: 4, opId: 9, ref: 'panel' } },
+    )
+    await turn()
+    for (const release of releaseViews) release()
+    await turn()
+
+    expect(gotFollow).toEqual([
+      { origin: { from: 'win-1', step: 1, opId: 1, ref: 'panel' } },
+      { origin: { from: 'win-1', step: 5, opId: 5, ref: 'panel' } },
+    ])
+    expect(gotTell).toEqual([
+      { cause: 'traceparent', origin: { from: 'win-1', step: 2, ref: 'panel' } },
+      { origin: { from: 'win-1', step: 3, ref: 'panel' } },
+    ])
+    expect(gotAsk).toEqual([{ cause: 'ask-cause', origin: { from: 'win-1', step: 4, opId: 9, ref: 'panel' } }])
+    expect(backendDesk.told.map((t) => t.origin)).toEqual([
+      { from: 'win-1', step: 2, ref: 'panel' },
+      { from: 'win-1', step: 3, ref: 'panel' },
+    ])
+    expect(backendDesk.asks.map((x) => x.origin)).toEqual([{ from: 'win-1', step: 4, opId: 9, ref: 'panel' }])
+    expect(backendDesk.views.map((v) => v.origin)).toEqual([
+      { from: 'win-1', step: 1, opId: 1, ref: 'panel' },
+      { from: 'win-1', step: 5, opId: 5, ref: 'panel' },
+    ])
+    expect(shownHow).toEqual([{ origin: { from: 'be-1', step: 12, opId: 3, ref: 'svc' } }])
+    expect(overHow).toEqual([{ cause: 'c-over', origin: { from: 'be-1', step: 13, opId: 4, ref: 'svc' } }])
+    expect(progHow).toEqual([{ cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } }])
+    expect(endHow).toEqual([{ origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } }])
+    // Exact non-private Traffic assertions on both ends (including chunked BIG tell and size accounting for origin).
+    // With `part: 64`, follow #2 (`missing`) splits across seqs 2-3, so tell #1 is seq 4 and chunked BIG tell starts at seq 5.
+    const expectedOutA: Traffic[] = [
+      { direction: 'out', seq: 1, kind: 'follow', id: 1, name: 'v', size: expect.any(Number), origin: { from: 'win-1', step: 1, opId: 1, ref: 'panel' } },
+      { direction: 'out', seq: 2, kind: 'follow', id: 2, name: 'missing', size: expect.any(Number), origin: { from: 'win-1', step: 5, opId: 5, ref: 'panel' } },
+      { direction: 'out', seq: 4, kind: 'tell', name: 'svc', size: expect.any(Number), cause: 'traceparent', origin: { from: 'win-1', step: 2, ref: 'panel' } },
+      { direction: 'out', seq: 5, kind: 'tell', name: 'svc', size: expect.any(Number), origin: { from: 'win-1', step: 3, ref: 'panel' } },
+      { direction: 'out', seq: expect.any(Number), kind: 'ask', id: 1, name: 'DO', size: expect.any(Number), cause: 'ask-cause', origin: { from: 'win-1', step: 4, opId: 9, ref: 'panel' } },
+    ]
+    const expectedInA: Traffic[] = [
+      { direction: 'in', seq: 1, kind: 'shown', id: 1, size: expect.any(Number), origin: { from: 'be-1', step: 12, opId: 3, ref: 'svc' } },
+      { direction: 'in', seq: 2, kind: 'over', id: 2, size: expect.any(Number), cause: 'c-over', origin: { from: 'be-1', step: 13, opId: 4, ref: 'svc' } },
+      { direction: 'in', seq: 4, kind: 'progress', id: 1, size: expect.any(Number), cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } },
+      { direction: 'in', seq: 5, kind: 'answer', id: 1, size: expect.any(Number), origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } },
+    ]
+    expect(trafficA.filter((t) => t.direction === 'out')).toEqual(expectedOutA)
+    expect(trafficB.filter((t) => t.direction === 'in')).toEqual(expectedOutA.map((t) => ({ ...t, direction: 'in' })))
+    expect(trafficA.filter((t) => t.direction === 'in')).toEqual(expectedInA)
+    expect(trafficB.filter((t) => t.direction === 'out')).toEqual(expectedInA.map((t) => ({ ...t, direction: 'out' })))
+    // The chunked BIG tell (seq 5) spanned multiple parts, so the subsequent ask took seq > 6.
+    const askOut = trafficA.find((t) => t.direction === 'out' && !('private' in t) && t.kind === 'ask')!
+    expect(askOut.seq).toBeGreaterThan(6)
+    // Traffic.size includes encoded origin bytes.
+    const plainTell = trafficA.find((t) => t.direction === 'out' && t.seq === 4)!
+    toBackend.tell('svc', { type: 'PING' }, { cause: 'traceparent' })
+    await turn()
+    const withoutOrigin = trafficA.filter((t) => t.direction === 'out').at(-1)!
+    expect(plainTell.size).toBeGreaterThan(withoutOrigin.size)
     view.stop()
   })
 })

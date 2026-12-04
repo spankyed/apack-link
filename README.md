@@ -100,9 +100,9 @@ backend.close('restarting') // or 'ended'
 
 | | |
 |---|---|
-| `send(frame, { cause, private })` | Sends a frame. Throws for one that cannot be sent, having taken no number. With no connection it waits |
+| `send(frame, { cause, origin, private })` | Sends a frame. Throws for one that cannot be sent, having taken no number. With no connection it waits |
 | `prepare(frame, how)` | Encodes a frame now and returns what `send` takes later, once, without encoding it again |
-| `onFrame((frame, cause) => …)` | Each frame the other end sent, once each, in the order it sent them |
+| `onFrame((frame, cause, origin) => …)` | Each frame the other end sent, once each, in the order it sent them |
 | `onTraffic((traffic) => …)` | Each frame as it is numbered to go out and as it is taken in, as a tap sees it |
 | `onEnd((ending) => …)` | Once, when the link has ended, with why |
 | `close(bye)` | Ends the link, having sent what was sent, with a goodbye if one is given: `restarting` or `ended` |
@@ -175,9 +175,10 @@ Nothing else. A new frame is a new thing a state can say, and is added with the 
 ### What cannot be sent
 
 - **One bad frame is one refusal.** A frame that cannot be sent throws where it was sent and takes no number:
-  a `TypeError` for one that cannot be encoded, a `RangeError` for one larger than a frame may be
-  (`bound.frame`) or sent with a cause longer than 1024 bytes. The link goes on, with nothing missing before
-  the next frame. Through `join`, the one ask or view it belonged to fails, and no other.
+  a `TypeError` for one that cannot be encoded or has invalid metadata, a `RangeError` for one larger than a frame
+  may be (`bound.frame`), sent with a cause longer than 1024 bytes, or sent with an origin longer than 256 bytes.
+  The link goes on, with nothing missing before the next frame. Through `join`, the one ask or view it belonged to
+  fails, and no other.
 - **`prepare(frame)` encodes a frame now, to be sent later** without being encoded again: what a peer holds for
   its views is refused where it was said, and crosses as it was when it was said.
 
@@ -190,8 +191,9 @@ Every size a link counts or reports is in bytes, of text as UTF-8.
   fits, and otherwise as parts, each numbered and each as long as fits, and is handed over whole in the place of
   its first. `part` is only the most a part may be.
 - **A batch is cut the same way:** into the fewest messages that fit, between the things said, in order.
-- **`LEAST` is 1144 bytes,** and is the least any link is carried on, whatever it is set with: the shortest part
-  (16), the longest cause (1024), what JSON puts around a thing numbered at the most (102), and the batch's two.
+- **`LEAST` is 1410 bytes,** and is the least any link is carried on, whatever it is set with: the shortest part
+  (16), the longest cause (1024), the longest origin (256), what JSON puts around a thing numbered at the most
+  (112), and the batch's two.
   A transport that takes less is closed as it is handed over, with a `RangeError` thrown by `dial`, `listen`,
   `carry` and `accept`. One a link opens for itself that takes less is closed, and the link ends `too narrow`:
   what is opened again is opened as it was. A hello that says the other end takes less is `too narrow`.
@@ -205,7 +207,7 @@ Every size a link counts or reports is in bytes, of text as UTF-8.
   link stops numbering what is sent, and it waits.
 - **Only a view's overtaken result is let go.** One that a later result of the same view overtakes while it
   waits is dropped: only the last matters. Nothing else is.
-- **Past the bound on what waits (`bound.waiting`) the link ends `overrun`,** saying by how much (counting each waiting frame with its cause).
+- **Past the bound on what waits (`bound.waiting`) the link ends `overrun`,** saying by how much (counting each waiting frame with its cause and origin).
 
 ### Knowing the other end is there
 
@@ -233,10 +235,12 @@ Every size a link counts or reports is in bytes, of text as UTF-8.
 
 ### What may be seen
 
-- **What caused a frame crosses with it.** `send(frame, { cause })`, and `onFrame` hears the cause.
+- **What caused and originated a frame crosses with it.** `send(frame, { cause, origin })`, and `onFrame` hears both
+  `cause` and `origin`. `origin` is peer-supplied and unauthenticated: hosts must not use `origin.from` for
+  authorization, and forwarding an inbound `how` passes the remote `origin` through unless replaced or omitted.
 - **A tap never sees what a frame carries.** `onTraffic` is told of each frame that begins after it is added, out
-  and in: its direction, number, kind, id, name, size and cause. Of one sent `{ private: true }`, only that it
-  crossed, its number and its size. Removing the last tap turns tapping off until another is added. Note that
+  and in: its direction, number, kind, id, name, size, cause and origin. Of one sent `{ private: true }`, only that
+  it crossed, its number and its size. Removing the last tap turns tapping off until another is added. Note that
   `private: true` redacts tap metadata only; it is not wire encryption (confidentiality and authentication belong
   to the transport).
 - **Nothing a link reports holds what a frame carries.** An ending names a kind, a number or a size, and what is
@@ -272,7 +276,7 @@ end that sent it.
 | `there: { window, clock }` | How long a connection may be quiet while this end is owed something (finite, more than 0) | Nothing is watched |
 | `bound.kept: { frames, size }` | How much sent and not yet taken there may be before nothing more is numbered (1 at least; `Infinity` for no bound) | 1024 frames, 16 MiB |
 | `bound.waiting: { frames, size }` | How much may wait to be numbered before the link ends `overrun` (0 at least; `Infinity` for no bound) | 16 384 frames, 64 MiB |
-| `bound.frame` | How many bytes one frame and its cause may be. 1024 at least (`Infinity` for no bound). A larger one is refused where it is sent, and one arriving in parts that add up to more ends the link `not a frame` | 64 MiB |
+| `bound.frame` | How many bytes one frame and its cause and origin may be. 1024 at least (`Infinity` for no bound). A larger one is refused where it is sent, and one arriving in parts that add up to more ends the link `not a frame` | 64 MiB |
 | `part` | The most a part, and a message of several things, may be, in bytes. 16 at least (`Infinity` for no part limit) | 1 MiB |
 | `codec` | What batches are encoded in. One that puts more around a frame than JSON does is refused | JSON |
 | `thrown(error)` | Handed what a listener (`onFrame`, `onEnd`, `onLink`), opening a connection, or a transport's `send` threw | Thrown again in a turn of its own |
@@ -335,7 +339,7 @@ ends whose connection can be dropped and whose backend can be restarted: `droppi
 **A run can be held to the model:** a queue each way between two ends, and whether each end is still there.
 `model()` is that, and each link put under it is noted as it is sent to, hands over and ends. Its `check` throws
 for the first thing an end did that the model could not have, with what led to it: a frame out of turn, twice,
-changed, with another cause or from nowhere, anything handed over after an ending, an ending for what crossed,
+changed, with another cause or origin, or from nowhere, anything handed over after an ending, an ending for what crossed,
 a session lost with both ends still there, and at rest, what was sent and never handed over. `underModel` puts
 its check after a scenario's own:
 

@@ -2,7 +2,7 @@
 // go, nothing else is, and past the bound with nothing left to let go the link ends by name.
 import { MessageChannel } from 'node:worker_threads'
 import { describe, expect, it } from 'vitest'
-import { dial, memoryPair, port, type Ending, type Frame, type Message, type Transport } from '../src/index.ts'
+import { dial, listen, memoryPair, port, type Ending, type Frame, type Message, type Origin, type Transport } from '../src/index.ts'
 
 const turn = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve) })
 const until = async (done: () => boolean): Promise<void> => { while (!done()) await turn() }
@@ -127,7 +127,7 @@ describe('past the bound', () => {
     if (ended[0]?.why === 'overrun') expect(ended[0].waiting.size).toBeGreaterThan(100)
 
     // When a waiting shown is overtaken with a much longer cause and then released under a small `part` limit,
-    // its updated `causeSize` keeps `frameSize` accurate so the short frame crosses whole instead of splitting.
+    // its updated `metaSize` keeps `frameSize` accurate so the short frame crosses whole instead of splitting.
     const { left: left2, right: right2, release } = held()
     const a2 = dial(left2, { part: 100, bound: { kept: { frames: 1, size: 1 << 20 } } })
     const b2 = listening(right2)
@@ -139,6 +139,45 @@ describe('past the bound', () => {
     await until(() => b2.heard.length === 3 || b2.ended.length > 0)
     expect(b2.ended).toEqual([])
     expect(b2.heard).toEqual([tell('numbered'), shown(1, 'b'), tell('after')])
+  })
+
+  it('counts origin bytes toward bound.waiting.size and delivers the replacement origin when an overtaken shown is updated', async () => {
+    const { left } = held()
+    const a = dial(left, { bound: { kept: { frames: 1, size: 1 << 20 }, waiting: { frames: 1000, size: 120 } } })
+    const ended: Ending[] = []
+    a.onEnd((ending) => { ended.push(ending) })
+    a.send(tell('numbered'))
+    a.send(shown(1, 'a'), { origin: { from: 's1', step: 1 } })
+    expect(ended).toEqual([])
+    // Replacing the waiting shown with a longer origin updates waitingSize accurately and triggers overrun.
+    a.send(shown(1, 'b'), { origin: { from: 'o'.repeat(120), step: 2 } })
+    expect(ended).toHaveLength(1)
+    expect(ended[0]).toMatchObject({ why: 'overrun', waiting: { frames: 1 }, bound: { frames: 1000, size: 120 } })
+    if (ended[0]?.why === 'overrun') expect(ended[0].waiting.size).toBeGreaterThan(120)
+
+    // Released under a small `part` limit, overtaken shown carries the replacement origin (or clears it) and stays unsplit.
+    const { left: left2, right: right2, release } = held()
+    const a2 = dial(left2, { part: 100, bound: { kept: { frames: 1, size: 1 << 20 } } })
+    const b2 = listen(right2)
+    const heard: Array<{ frame: Frame; cause?: string; origin?: Origin }> = []
+    const b2Ended: Ending[] = []
+    b2.onFrame((frame, cause, origin) => {
+      heard.push({ frame, ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }) })
+    })
+    b2.onEnd((ending) => { b2Ended.push(ending) })
+    a2.send(tell('numbered'))
+    a2.send(shown(1, 'a'), { cause: 'c1', origin: { from: 'be-1', step: 1, ref: 'v1' } })
+    a2.send(shown(1, 'b'), { origin: { from: 'o'.repeat(180), step: 2, ref: 'v1' } })
+    a2.send(shown(2, 'x'), { cause: 'c2', origin: { from: 'be-1', step: 3 } })
+    a2.send(shown(2, 'y'))
+    release()
+    await until(() => heard.length === 3 || b2Ended.length > 0)
+    expect(b2Ended).toEqual([])
+    expect(heard).toEqual([
+      { frame: tell('numbered') },
+      { frame: shown(1, 'b'), origin: { from: 'o'.repeat(180), step: 2, ref: 'v1' } },
+      { frame: shown(2, 'y') },
+    ])
   })
 })
 

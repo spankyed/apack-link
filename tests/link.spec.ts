@@ -605,7 +605,7 @@ describe('what carries a link taking no message longer than it says', () => {
   const frames = (count: number): Frame[] => Array.from({ length: count }, (_, at) => tell(`✓é ${'x'.repeat(100 + at)}`))
 
   it('is handed a turn\'s frames as more than one text, none longer, and they arrive in order', async () => {
-    const { narrow, right, texts } = limited(1400)
+    const { narrow, right, texts } = limited(2400)
     const a = dial(narrow, { bound })
     const heard: Frame[] = []
     const ended: Ending[] = []
@@ -619,9 +619,9 @@ describe('what carries a link taking no message longer than it says', () => {
     expect(heard).toEqual(sent)
     expect(ended).toEqual([{ why: 'goodbye', bye: 'ended' }])
     expect(texts.length).toBeGreaterThan(1)
-    expect(Math.max(...texts.map(bytes))).toBeLessThanOrEqual(1400)
+    expect(Math.max(...texts.map(bytes))).toBeLessThanOrEqual(2400)
     // The hello is first, in the first, and the goodbye last, in the last.
-    expect((JSON.parse(texts[0]!) as unknown[])[0]).toEqual({ ...saidHello, most: 1400 })
+    expect((JSON.parse(texts[0]!) as unknown[])[0]).toEqual({ ...saidHello, most: 2400 })
     expect((JSON.parse(texts.at(-1)!) as unknown[]).at(-1)).toEqual({ bye: 'ended' })
   })
 
@@ -642,7 +642,7 @@ describe('what carries a link taking no message longer than it says', () => {
   })
 
   it('is handed one text for a turn that fits in one', async () => {
-    const { narrow, texts } = limited(1400)
+    const { narrow, texts } = limited(2400)
     const a = dial(narrow, { bound })
     a.send(tell(1))
     a.send(tell(2))
@@ -663,12 +663,12 @@ describe('what carries a link taking no message longer than it says', () => {
     for (const frame of sent) a.send(frame)
     await turn()
     expect(a.kept()).toBe(40)
-    const { narrow, right, texts } = limited(1400)
+    const { narrow, right, texts } = limited(2400)
     a.carry(narrow)
     right.send(wire({ ...HELLO, resumes: said[0]!.session }))
     await turn()
     expect(texts.length).toBeGreaterThan(2)
-    expect(Math.max(...texts.map(bytes))).toBeLessThanOrEqual(1400)
+    expect(Math.max(...texts.map(bytes))).toBeLessThanOrEqual(2400)
     const crossed = texts.flatMap((text) => JSON.parse(text) as Array<{ seq?: number; frame?: Frame }>).filter((one) => one.seq !== undefined)
     expect(crossed.map((one) => one.seq)).toEqual(sent.map((_, at) => at + 1))
     expect(crossed.map((one) => one.frame)).toEqual(sent)
@@ -762,7 +762,7 @@ describe('what carries a link taking no message longer than it says', () => {
   it('is asked through what accepts connections, as is how much it has not written', async () => {
     const made: Array<ReturnType<typeof dial>> = []
     const take = only(accept((one) => { made.push(one) }, { bound: { ...bound, kept: { frames: 1000, size: 100_000 } } }))
-    const { narrow, right, texts } = limited(1400)
+    const { narrow, right, texts } = limited(2400)
     let unwritten = 0
     take({ ...narrow, waiting: () => unwritten })
     const heard: Frame[] = []
@@ -772,7 +772,7 @@ describe('what carries a link taking no message longer than it says', () => {
     for (const frame of sent) made[0]!.send(frame)
     await turn()
     expect(heard).toEqual(sent)
-    expect(Math.max(...texts.map(bytes))).toBeLessThanOrEqual(1400)
+    expect(Math.max(...texts.map(bytes))).toBeLessThanOrEqual(2400)
     unwritten = 500_000
     made[0]!.send(tell('waits'))
     expect(made[0]!.waiting()).toBe(1)
@@ -804,24 +804,24 @@ describe('the longest message an end takes', () => {
   it('is kept to by the other end, once it has said so: a batch is cut to the shorter of what the two take', async () => {
     const { bare, right, texts } = facingBare()
     const a = dial({ ...right, most: 5000 }, { bound })
-    bare.send(wire({ ...HELLO, most: 1400 }))
+    bare.send(wire({ ...HELLO, most: 2400 }))
     await turn()
     const sent = frames(40)
     for (const frame of sent) a.send(frame)
     await turn()
     const after = texts.slice(1)
     expect(after.length).toBeGreaterThan(1)
-    expect(Math.max(...after.map(bytes))).toBeLessThanOrEqual(1400)
-    for (let at = 1; at < after.length; at++) expect(bytes(after[at - 1]!) + bytes(after[at]!) - 1).toBeGreaterThan(1400)
+    expect(Math.max(...after.map(bytes))).toBeLessThanOrEqual(2400)
+    for (let at = 1; at < after.length; at++) expect(bytes(after[at - 1]!) + bytes(after[at]!) - 1).toBeGreaterThan(2400)
     expect(after.flatMap((text) => JSON.parse(text) as Array<{ frame: Frame }>).map((one) => one.frame)).toEqual(sent)
     // And to its own, where that is the shorter.
     const other = facingBare()
-    const b = dial({ ...other.right, most: 1400 }, { bound })
+    const b = dial({ ...other.right, most: 2400 }, { bound })
     other.bare.send(wire({ ...HELLO, most: 5000 }))
     await turn()
     for (const frame of sent) b.send(frame)
     await turn()
-    expect(Math.max(...other.texts.map(bytes))).toBeLessThanOrEqual(1400)
+    expect(Math.max(...other.texts.map(bytes))).toBeLessThanOrEqual(2400)
   })
 
   it('ends the link of an end that opened the connection, saying both, when it is less than a frame that end may send', async () => {
