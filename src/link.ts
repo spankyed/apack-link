@@ -18,9 +18,9 @@ export { LEAST, LINK, type Bye, type Ending, type Origin, type Sending, type Siz
 export interface Link {
   /**
    * Sends a frame, or one this link prepared. Throws if the frame cannot be sent, having sent nothing and taken no
-   * number: that one frame is refused, and the link goes on. A `TypeError` for one that cannot be encoded,
-   * and a `RangeError` for one larger, with its cause, than `bound.frame`, or whose cause is longer than 1024
-   * bytes. While there is no connection it waits,
+   * number: that one frame is refused, and the link goes on. A `TypeError` for one that cannot be encoded or has
+   * invalid metadata, and a `RangeError` for one larger, with its cause and origin, than `bound.frame`, whose cause is
+   * longer than 1024 bytes, or whose origin is longer than 256 bytes. While there is no connection it waits,
    * and leaves on the next. After the link has closed it sends nothing.
    */
   send(frame: Frame, how?: Sending): void
@@ -79,7 +79,7 @@ export interface Listener extends Link {
 
 declare const PREPARED: unique symbol
 
-/** A frame encoded by a link, to be sent by it later: what `prepare` returns. It says the frame's kind and encoded byte size (including cause), and nothing else. */
+/** A frame encoded by a link, to be sent by it later: what `prepare` returns. It says the frame's kind and encoded byte size (including cause and origin), and nothing else. */
 export interface Prepared {
   readonly [PREPARED]: true
   readonly prepared: Frame['kind']
@@ -92,7 +92,7 @@ export interface Options {
   /**
    * `kept`: how much sent and not yet taken there may be before a link stops numbering what is sent, counted as
    * well against what the transport says it has not yet written. `waiting`: how much may wait to be numbered
-   * before the link ends `overrun`. `frame`: how many bytes one frame and its cause may be, past which it is
+   * before the link ends `overrun`. `frame`: how many bytes one frame and its cause and origin may be, past which it is
    * refused where it is sent; 64 MiB unless given, and 1024 at least.
    */
   bound?: { readonly kept?: Partial<Size>; readonly waiting?: Partial<Size>; readonly frame?: number }

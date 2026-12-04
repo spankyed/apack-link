@@ -263,14 +263,21 @@ describe('a private frame', () => {
     const b = listen(right)
     const out = tapped(a)
     const in_ = tapped(b)
-    const heard: Frame[] = []
-    b.onFrame((frame) => { heard.push(frame) })
-    a.send({ kind: 'ask', id: 1, to: 'vault', name: 'UNLOCK', args: { passphrase: 'p' } }, { cause: 'login', private: true })
+    const heard: Array<{ frame: Frame; cause?: string; origin?: unknown }> = []
+    b.onFrame((frame, cause, origin) => { heard.push({ frame, cause, origin }) })
+    a.send(
+      { kind: 'ask', id: 1, to: 'vault', name: 'UNLOCK', args: { passphrase: 'p' } },
+      { cause: 'login', origin: { from: 'win-1', step: 5, opId: 2, ref: 'vault' }, private: true },
+    )
     await turn()
     expect(out).toEqual([{ direction: 'out', seq: 1, private: true, size: expect.any(Number) }])
     expect(in_).toEqual([{ direction: 'in', seq: 1, private: true, size: expect.any(Number) }])
     // What it carries still reaches the other end: private is about what may be seen of it, not what it says.
-    expect(heard).toEqual([{ kind: 'ask', id: 1, to: 'vault', name: 'UNLOCK', args: { passphrase: 'p' } }])
+    expect(heard).toEqual([{
+      frame: { kind: 'ask', id: 1, to: 'vault', name: 'UNLOCK', args: { passphrase: 'p' } },
+      cause: 'login',
+      origin: { from: 'win-1', step: 5, opId: 2, ref: 'vault' },
+    }])
   })
 })
 
@@ -303,7 +310,7 @@ describe('what a frame carries', () => {
       { kind: 'over', id: 1, failure: { kind: 'reloaded', message: MARK } },
     ]
     for (const frame of frames) a.send(frame)
-    a.send({ kind: 'tell', to: MARK, event: carried }, { private: true })
+    a.send({ kind: 'tell', to: MARK, event: carried }, { cause: MARK, origin: { from: MARK, ref: MARK }, private: true })
     a.send({ kind: 'ask', id: 2, to: MARK, name: MARK, args: carried }, { private: true })
     a.send({ kind: 'follow', id: 2, feature: MARK, view: MARK, args: carried }, { private: true })
     await turn()

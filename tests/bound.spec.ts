@@ -127,7 +127,7 @@ describe('past the bound', () => {
     if (ended[0]?.why === 'overrun') expect(ended[0].waiting.size).toBeGreaterThan(100)
 
     // When a waiting shown is overtaken with a much longer cause and then released under a small `part` limit,
-    // its updated `causeSize` keeps `frameSize` accurate so the short frame crosses whole instead of splitting.
+    // its updated `metaSize` keeps `frameSize` accurate so the short frame crosses whole instead of splitting.
     const { left: left2, right: right2, release } = held()
     const a2 = dial(left2, { part: 100, bound: { kept: { frames: 1, size: 1 << 20 } } })
     const b2 = listening(right2)

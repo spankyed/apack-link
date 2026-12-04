@@ -115,7 +115,7 @@ only a frame is numbered. A link that numbered its own words would have more to 
 | `{ "bye": "restarting" }` | This end is going on purpose and is to be reached again |
 | `{ "bye": "ended" }` | This end is going on purpose and is not coming back |
 
-A frame crosses as `{ "seq": n, "frame": { … } }`, with `"cause"` and `"private"` when it has them, or as parts:
+A frame crosses as `{ "seq": n, "frame": { … } }`, with `"cause"`, `"origin"` and `"private"` when it has them, or as parts:
 `{ "seq": n, "part": i, "of": count, "data": piece }`. A goodbye is the last thing in the last batch.
 
 ```
@@ -135,7 +135,7 @@ anything an end sends is a change to that file.
 - **One bad frame is one refusal.** A frame is encoded and measured before it takes its number, when it is sent,
   and a batch is those encodings joined: joining cannot fail, so nothing that can runs between a number and the
   transport. A frame that cannot be encoded is refused with a `TypeError`. One that is larger, with its
-  cause, than a frame may be (`bound.frame`: 64 MiB unless given, and 1024 bytes at least, so that what a peer
+  cause and origin, than a frame may be (`bound.frame`: 64 MiB unless given, and 1024 bytes at least, so that what a peer
   says in place of a value it could not send always fits) is refused with a `RangeError`. Neither ends the link.
   `Link.prepare` does both now for a frame to be sent later, and throws what `send` would: what comes back is
   sent once, by the link that prepared it, as it was encoded then.
@@ -149,18 +149,19 @@ anything an end sends is a change to that file.
   reads the one and keeps to it. `accept` hands a link the transport's `most` and `waiting` with it.
   - **Cut to fit, not set to match.** How long a part is, is not something set against what carries the link.
     A link numbers a frame once the other end has been met, so it knows what the transport takes and what the
-    other end said it takes: a frame crosses whole where it, what caused it, 102 bytes around them and the
-    batch's two fit in the less of those, and otherwise in parts, each as long as fits. `part` is only the most
-    a part may be, for a host that wants no write longer. So a server that takes a megabyte, and a link left
+    other end said it takes: a frame crosses whole where it, what caused and originated it, 112 bytes around them
+    and the batch's two fit in the less of those, and otherwise in parts, each as long as fits. `part` is only the
+    most a part may be, for a host that wants no write longer. So a server that takes a megabyte, and a link left
     as it comes, talk: the parts are a little under a megabyte.
   - **Found as a connection is handed over.** What takes no message of `LEAST` bytes does not carry a link:
     `dial`, `listen`, `carry` and `accept` close it and throw a `RangeError`, and a link that opened it for
     itself counts it as a connection that did not hold. That is all a transport is held to as it is handed
-    over. `LEAST` is 1144: the shortest part there is (16), the
-    longest cause (1024), 102 around them and the batch's two. It depends on nothing a link is set with.
-  - **What is around a frame is counted, not allowed for.** The 102 is the most JSON puts around a thing
-    numbered: a first part that is private and has a cause,
-    `{"seq":,"part":,"of":,"data":,"cause":,"private":true}`, which is 54 bytes, and three numbers of
+    over. `LEAST` is 1410: the shortest part there is (16), the
+    longest cause (1024), the longest origin (256), 112 around them and the batch's two. It depends on nothing a
+    link is set with.
+  - **What is around a frame is counted, not allowed for.** The 112 is the most JSON puts around a thing
+    numbered: a first part that is private and has a cause and an origin,
+    `{"seq":,"part":,"of":,"data":,"cause":,"origin":,"private":true}`, which is 64 bytes, and three numbers of
     sixteen digits, the longest a count is. A frame whole has less around it. The core measures it from the
     codec built in, and an end is not made with a codec that puts more (a `TypeError`): what a link cuts to
     fit then fits, whatever it is encoded in.
@@ -341,19 +342,23 @@ An ask is delivered at most once, because a frame is: an answer lost on the way 
 
 ## What caused a frame, and what may be seen of it
 
-- **Cause.** `send(frame, { cause })` (and `Port` methods/callbacks via `how?: Sending`). A cause is a short text the kernel makes, naming the step that sent the
+- **Cause and origin.** `send(frame, { cause, origin })` (and `Port` methods/callbacks via `how?: Sending`). A cause is a short text the kernel makes, naming the step that sent the
   frame. It crosses beside the frame (`{ "seq", "frame", "cause" }`), and `onFrame` hears it. A link never reads
-  it. It is 1024 bytes at most as it crosses, and a frame sent with a longer one is refused where it is sent: it
-  crosses whole beside a frame or its first part, so what a link needs of what carries it counts it in. A result that overtook another while waiting carries its own cause.
+  it. It is 1024 bytes at most as it crosses, and a frame sent with a longer one is refused where it is sent.
+  `origin` is a separate structured, payload-free metadata slot (`{ from, step?, opId?, ref? }`) up to 256 encoded
+  bytes so sender/correlation identity does not collide with host tracing in `cause`; it is peer-supplied and
+  unauthenticated (hosts must not use `origin.from` for authorization). Both cross whole beside a frame or its first
+  part, so what a link needs of what carries it counts them in. A result that overtook another while waiting carries
+  its own cause and origin.
 - **Tap.** `onTraffic(seen)` is told of each frame as it is numbered to go out, and as it is taken in: direction,
-  number, kind, id, name (a tell's `to`, an ask's name, a view's name), bytes of its text, and cause. Never what it
+  number, kind, id, name (a tell's `to`, an ask's name, a view's name), bytes of its text, cause, and origin. Never what it
   carries. `onTraffic`, `onFrame` and `onEnd` each return an unsubscribe function; when the last tap is removed,
   tapping stops until another is added. A tap is told of frames that begin after it is added, so a frame in parts
   that had already begun before the tap was added is not half-counted. A codec encodes what it decodes; if
   re-encoding an arriving entry throws, the error goes to `thrown`, that one tap event is skipped, and the frame is
   still handed over as normal. A tap that throws is the tap's to answer for; the link goes on.
 - **Private.** `send(frame, { private: true })` marks it on the wire (`"private": true`). A tap at either end is
-  told only that it crossed, its number and its size: no kind, id, name or cause. This redacts tap metadata only
+  told only that it crossed, its number and its size: no kind, id, name, cause or origin. This redacts tap metadata only
   (it is not wire encryption; confidentiality and authentication belong to the transport). The frame itself reaches
   the other end as any other does.
 - **Nothing a link reports holds what a frame carries.** A frame that cannot be put into text is refused with
@@ -370,7 +375,7 @@ An ask is delivered at most once, because a frame is: an answer lost on the way 
 - **`link.prepare(frame)`** encodes a frame now, to be sent later as it was now. The hold uses it, so what it holds
   is encoded once, refused where it was said, and sent as it was when it was said.
 - **A frame longer than a part** (`part`, 1 MiB unless given, in bytes), and no larger than a frame may be,
-  crosses as parts: `{ seq, part, of, data }`, each numbered, one after another, the first carrying the cause and whether it is
+  crosses as parts: `{ seq, part, of, data }`, each numbered, one after another, the first carrying the cause, origin and whether it is
   private. The other end takes each in turn and says it took it, so a resume picks up within the frame, and hands
   the frame over whole once the last has arrived, in its first part's place. Anything between its parts other than
   the next one is not a frame.
@@ -394,7 +399,7 @@ An ask is delivered at most once, because a frame is: an answer lost on the way 
   much longer than a part, and a resume sends again what was kept the same way. All of it leaves at the end of
   the turn, as any batch does: nothing is handed to what carries a link while whoever is sending is still in
   `send`, so nothing a transport does there, throwing among it, comes back to them.
-- **A tap's `size`** is how many bytes a frame is as it crosses, numbered and with its cause: for a frame in parts,
+- **A tap's `size`** is how many bytes a frame is as it crosses, numbered and with its cause and origin: for a frame in parts,
   all of its parts, the same at both ends.
 
 ## What a link is carried on

@@ -89,11 +89,15 @@ export type Ending =
 export interface Size { readonly frames: number; readonly size: number }
 
 /**
- * Structured, payload-free sender and correlation metadata carried alongside a numbered frame, independent of `cause`:
+ * Structured, payload-free sender and correlation metadata carried alongside a numbered frame, independent of `cause`,
+ * up to 256 encoded bytes:
  * - `from`: opaque sender identity (system id or host-assigned sender token; non-empty string).
  * - `step`: sender step number that emitted this frame (non-negative safe integer), when emitted by a state kernel.
  * - `opId`: sender's local operation id (non-negative safe integer), for correlating asks, progress, answers, and follows.
  * - `ref`: optional sender state ref for native host attribution.
+ *
+ * `origin` is peer-supplied and unauthenticated: hosts must not rely on `origin.from` for authorization, and forwarding
+ * an inbound `how` object carries the remote `origin` through unless replaced or omitted.
  */
 export interface Origin {
   readonly from: string
@@ -104,7 +108,7 @@ export interface Origin {
 
 /**
  * How a frame is sent: what caused it (`cause`, a short text up to 1024 encoded bytes), structured sender/correlation
- * metadata (`origin`, up to 1024 encoded bytes), and whether it is private.
+ * metadata (`origin`, up to 256 encoded bytes), and whether it is private.
  */
 export interface Sending { readonly cause?: string; readonly origin?: Origin; readonly private?: boolean }
 
@@ -198,7 +202,7 @@ const TRIES = 6
 /** How many bytes what caused a frame may be, as it crosses: it is a short text, and it crosses whole beside a frame or its first part. */
 const CAUSE = 1024
 /** How many bytes a frame's structured origin may be, as it crosses: it crosses whole beside a frame or its first part. */
-const ORIGIN = 1024
+const ORIGIN = 256
 /**
  * The shortest message a link is carried on at all: one that holds the shortest part there is, the longest cause
  * and origin there may be beside it, what is put around them, and the batch's own two. On anything that takes this,
@@ -379,7 +383,7 @@ const seen = (direction: 'out' | 'in', seq: number, size: number, about: About):
   }
 
 /** A frame encoded, with what is told of it and, for a view's result, which view. `size` includes its cause and origin. */
-export interface Ready { encoded: Message; size: number; causeSize: number; about: About; readonly view?: number }
+export interface Ready { encoded: Message; size: number; metaSize: number; about: About; readonly view?: number }
 
 /**
  * A frame encoded, and how many bytes that is with its cause and origin. Throws for one that cannot be sent: a
@@ -397,13 +401,14 @@ export function ready(set: Setup, frame: Frame, how: Sending): Ready {
   if (how.cause !== undefined && how.cause.length > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
   const causeSize = how.cause === undefined ? 0 : sizeOf(set.codec.encode(how.cause))
   if (causeSize > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
+  if (how.origin !== undefined && how.origin.from.length + (how.origin.ref?.length ?? 0) > ORIGIN) throw new RangeError('What originated a frame is longer than may be said')
   const originCopy = how.origin === undefined ? undefined : copyOrigin(how.origin)
   const originSize = originCopy === undefined ? 0 : sizeOf(set.codec.encode(originCopy))
   if (originSize > ORIGIN) throw new RangeError('What originated a frame is longer than may be said')
   const metaSize = causeSize + originSize
   const size = frameSize + metaSize
   if (size > set.largest) throw new RangeError('A frame is larger than may be sent')
-  return { encoded, size, causeSize: metaSize, about: aboutOf(valid, originCopy === undefined ? how : { ...how, origin: originCopy }), ...(valid.kind === 'shown' ? { view: valid.id } : {}) }
+  return { encoded, size, metaSize, about: aboutOf(valid, originCopy === undefined ? how : { ...how, origin: originCopy }), ...(valid.kind === 'shown' ? { view: valid.id } : {}) }
 }
 
 /** The connection an end is on, with what is said on it this turn. */
@@ -777,17 +782,17 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
   /**
    * Numbers a frame, in parts if it is longer than a part or than the connection has room for, each in turn. The
    * room is what the transport and the other end take, less what is put around a thing numbered and the batch's
-   * two; what caused the frame crosses beside it, or beside its first part, and has its share of that.
+   * two; what caused and originated the frame crosses beside it, or beside its first part, and has its share of that.
    */
-  const number = (encoded: Message, size: number, causeSize: number, about: About): void => {
+  const number = (encoded: Message, size: number, metaSize: number, about: About): void => {
     const first = s.sent + 1
     const on = s.now!
     const room = Math.min(on.most ?? Infinity, on.takes) - AROUND - 2
-    const frameSize = size - causeSize
+    const frameSize = size - metaSize
     let crossing = 0
-    if (frameSize <= Math.min(part, room - causeSize)) crossing = unit([['frame', encoded]], about, true)
+    if (frameSize <= Math.min(part, room - metaSize)) crossing = unit([['frame', encoded]], about, true)
     else {
-      const pieces = partsOf(encoded, Math.min(part, room - causeSize), Math.min(part, room))
+      const pieces = partsOf(encoded, Math.min(part, room - metaSize), Math.min(part, room))
       pieces.forEach((data, at) => { crossing += unit([['part', codec.encode(at)], ['of', codec.encode(pieces.length)], ['data', data]], about, at === 0) })
     }
     if (s.tapped) out.push({ do: 'traffic', traffic: seen('out', first, crossing, about) })
@@ -830,7 +835,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       s.waiting[s.waitingHead++] = undefined as never
       s.waitingSize -= one.size
       if (one.view !== undefined && s.showing.get(one.view) === one) s.showing.delete(one.view)
-      number(one.encoded, one.size, one.causeSize, one.about)
+      number(one.encoded, one.size, one.metaSize, one.about)
     }
     if (s.waitingHead === s.waiting.length) {
       s.waiting = []
@@ -947,13 +952,16 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     const { seq, cause, origin } = arrived
     if (!isCount(seq) || seq === 0) { unknown(); return false }
     if (cause !== undefined && (typeof cause !== 'string' || cause.length > CAUSE)) { unknown(); return false }
-    if (origin !== undefined && !isOrigin(origin)) { unknown(); return false }
+    if (origin !== undefined && (!isOrigin(origin) || origin.from.length + (origin.ref?.length ?? 0) > ORIGIN)) { unknown(); return false }
     if (arrived.private !== undefined && arrived.private !== true) { unknown(); return false }
-    const causeSize = cause === undefined ? 0 : sizeOf(codec.encode(cause))
-    if (causeSize > CAUSE) { unknown(); return false }
+    let causeSize: number
+    let originSize: number
     const originCopy = origin === undefined ? undefined : copyOrigin(origin)
-    const originSize = originCopy === undefined ? 0 : sizeOf(codec.encode(originCopy))
-    if (originSize > ORIGIN) { unknown(); return false }
+    try {
+      causeSize = cause === undefined ? 0 : sizeOf(codec.encode(cause))
+      originSize = originCopy === undefined ? 0 : sizeOf(codec.encode(originCopy))
+    } catch { unknown(); return false }
+    if (causeSize > CAUSE || originSize > ORIGIN) { unknown(); return false }
     const metaSize = causeSize + originSize
     if ('frame' in arrived) {
       if (!hasOnly(arrived, FRAME_KEYS)) { unknown(); return false }
@@ -1076,15 +1084,15 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
   const send = (one: Ready): void => {
     if (s.ending) return
     if (waitingLen() && roomy(false)) pump(false)
-    const { encoded, size, causeSize, about, view } = one
-    if (!waitingLen() && roomy(false)) { number(encoded, size, causeSize, about); return }
+    const { encoded, size, metaSize, about, view } = one
+    if (!waitingLen() && roomy(false)) { number(encoded, size, metaSize, about); return }
     // A view's result waiting to be numbered is overtaken by a later one, which takes its place in the order.
     const overtaken = view === undefined ? undefined : s.showing.get(view)
     if (overtaken) {
       s.waitingSize += size - overtaken.size
       overtaken.encoded = encoded
       overtaken.size = size
-      overtaken.causeSize = causeSize
+      overtaken.metaSize = metaSize
       overtaken.about = about
     } else {
       s.waiting.push(one)

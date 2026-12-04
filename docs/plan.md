@@ -448,11 +448,12 @@ Built: a part as long as a connection has room for, `LEAST`, and `narrowest` and
 How long a part was, how large a frame might be and how long a message the transport took had to agree, and a link
 left as it came was refused by a server that took a megabyte. Now a frame is cut, where it is numbered, to what
 the transport and the other end take; `part` is only the most a part may be; and the least a link is carried on
-is one number, 1144 bytes, that depends on nothing it is set with: the shortest part, the longest cause, the
-102 bytes JSON puts around a thing numbered at the most, and the batch's two. What is kept is sent again as it
+is one number, 1410 bytes (originally 1144 before the 256-byte `origin` slot and its 10-byte key), that depends on
+nothing it is set with: the shortest part, the longest cause, the longest origin, the 112 bytes JSON puts around a
+thing numbered at the most, and the batch's two. What is kept is sent again as it
 was, so the one thing still refused is a connection narrower than what is kept, and not yet taken, was cut for.
 
-Done when: a link left as it comes is carried on anything that takes 1144 bytes, at either end, with a frame as
+Done when: a link left as it comes is carried on anything that takes `LEAST` bytes, at either end, with a frame as
 large as one may be; and nothing sent is longer than either end takes, whatever a frame holds and however far
 the numbering has got.
 

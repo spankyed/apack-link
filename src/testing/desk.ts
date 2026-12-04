@@ -2,7 +2,7 @@
 // followed, and does only what the scenario has it do. And the other side of each: an ask and a view as whoever
 // made them sees them.
 import type { Failure } from '../frames.js'
-import type { Sending } from '../link.js'
+import type { Origin, Sending } from '../link.js'
 import type { Following, Outcome, Port } from '../peer.js'
 
 /** An ask as the system asked sees it. */
@@ -11,6 +11,7 @@ export interface Asked {
   readonly name: string
   readonly args: unknown
   readonly cause?: string
+  readonly origin?: Origin
   heard(update: unknown, how?: Sending): void
   ended(outcome: Outcome, how?: Sending): void
   /** How many times it was told whoever asked has gone. */
@@ -23,6 +24,7 @@ export interface Viewed {
   readonly view: string
   readonly args: unknown
   readonly cause?: string
+  readonly origin?: Origin
   shown(update: unknown, how?: Sending): void
   over(failure: Failure, how?: Sending): void
   /** How many times it was stopped. */
@@ -31,7 +33,7 @@ export interface Viewed {
 
 export interface Desk {
   readonly port: Port
-  readonly told: Array<{ to: string; event: unknown; cause?: string }>
+  readonly told: Array<{ to: string; event: unknown; cause?: string; origin?: Origin }>
   readonly asks: Asked[]
   readonly views: Viewed[]
 }
@@ -47,17 +49,17 @@ export function desk(does: { tell?(to: string, event: unknown, how?: Sending): v
     views: [],
     port: {
       tell: (to, event, how) => {
-        made.told.push({ to, event, ...(how?.cause === undefined ? {} : { cause: how.cause }) })
+        made.told.push({ to, event, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }) })
         does.tell?.(to, event, how)
       },
       ask: (to, name, args, heard, ended, how) => {
-        const asked: Asked = { to, name, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), heard, ended, left: 0 }
+        const asked: Asked = { to, name, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), heard, ended, left: 0 }
         made.asks.push(asked)
         does.ask?.(asked)
         return () => { asked.left++ }
       },
       follow: (feature, view, args, shown, over, how) => {
-        const viewed: Viewed = { feature, view, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), shown, over, stopped: 0 }
+        const viewed: Viewed = { feature, view, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), shown, over, stopped: 0 }
         made.views.push(viewed)
         const more = does.follow?.(viewed)
         return { stop: () => { viewed.stopped++ }, ...(more ?? {}) }

@@ -1,19 +1,19 @@
 // The model every scenario's ends are held to, shown able to fail: ends that are not a link's, each wrong in one
 // way, are each found, and what a link may do is let pass.
 import { describe, expect, it } from 'vitest'
-import { dial, listen, memoryPair, type Bye, type Ending, type Frame, type Link, type Prepared, type Transport } from '../src/index.ts'
+import { dial, listen, memoryPair, type Bye, type Ending, type Frame, type Link, type Origin, type Prepared, type Transport } from '../src/index.ts'
 import { auditIndependence, everyOrder, type Resource, type Schedule } from '@apackdev/orderings'
 import { droppingMemoryEnds, memoryEnds, model, underModel, type Model } from '../src/testing/index.ts'
 import { msgpack } from './support/msgpack.ts'
 
 /** An end that does what it is told to, and nothing a link does: it hands over what the spec says, when it says. */
 const puppet = (refuses: (frame: Frame) => boolean = () => false) => {
-  const hears: Array<(frame: Frame, cause?: string) => void> = []
+  const hears: Array<(frame: Frame, cause?: string, origin?: Origin) => void> = []
   const ends: Array<(ending: Ending) => void> = []
   const closed: Array<Bye | undefined> = []
   const made = {
     closed,
-    hand: (frame: Frame, cause?: string) => { for (const hear of hears) hear(frame, cause) },
+    hand: (frame: Frame, cause?: string, origin?: Origin) => { for (const hear of hears) hear(frame, cause, origin) },
     end: (ending: Ending) => { for (const ended of ends) ended(ending) },
     link: {
       send: ((frame: Frame | Prepared) => { if (!('prepared' in frame) && refuses(frame)) throw new RangeError('refused') }) as Link['send'],
@@ -184,6 +184,18 @@ describe('what the model lets pass', () => {
     right.hand(tell(new Uint8Array([1, 2, 3])))
     held.check()
   })
+
+  it('frames with matching origin, including prepared frames whose origin object is mutated after', () => {
+    const { held, right, a } = two()
+    const mutable = { from: 'win-1', step: 1, opId: 2, ref: 'panel' }
+    const ready = a.prepare(tell('prep'), { cause: 'c1', origin: mutable })
+    mutable.from = 'mutated'
+    a.send(ready)
+    a.send(tell('direct'), { origin: { from: 'win-1', step: 2 } })
+    right.hand(tell('prep'), 'c1', { from: 'win-1', step: 1, opId: 2, ref: 'panel' })
+    right.hand(tell('direct'), undefined, { from: 'win-1', step: 2 })
+    held.check()
+  })
 })
 
 describe('what the model finds', () => {
@@ -206,6 +218,8 @@ describe('what the model finds', () => {
     expect(found(({ right }) => { right.hand(tell(1)) })).toMatch(/not the next one/)
     expect(found(({ right, a }) => { a.send(tell({ n: 1 })); right.hand(tell({ n: 1, more: true })) })).toMatch(/not the next one/)
     expect(found(({ right, a }) => { a.send(tell([1, 2])); right.hand(tell({ 0: 1, 1: 2 })) })).toMatch(/not the next one/)
+    expect(found(({ right, a }) => { a.send(tell(1), { origin: { from: 'a' } }); right.hand(tell(1), undefined, { from: 'b' }) })).toMatch(/not the next one.*from \{"from":"b"\}/)
+    expect(found(({ right, a }) => { a.send(tell(1), { origin: { from: 'a' } }); right.hand(tell(1)) })).toMatch(/not the next one/)
   })
 
   it('a frame handed back to the end that sent it', () => {

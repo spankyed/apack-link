@@ -336,29 +336,34 @@ describe('what a link needs of what carries it, with frames in parts', () => {
     return { heard, ended }
   }
   const cause = 'c'.repeat(1022)
+  const origin = { from: 'o'.repeat(245) }
   const around = JSON.stringify(tell('')).length
   /** As large as a frame may be here, of text that is twice as long as a part's data. */
-  const largest = tell('"'.repeat((100_000 - 1024 - around) / 2))
+  const largest = tell('"'.repeat((100_000 - 1024 - 256 - around) / 2))
 
-  it('is 2178 bytes at the least, whatever a link is set with: the shortest part, the longest cause and origin, what goes around them, and the batch\'s two', () => {
-    expect(LEAST).toBe(16 + 1024 + 1024 + 112 + 2)
+  it('is 1410 bytes at the least, whatever a link is set with: the shortest part, the longest cause and origin, what goes around them, and the batch\'s two', () => {
+    expect(LEAST).toBe(16 + 1024 + 256 + 112 + 2)
   })
 
   it('is the least any link is carried on, however long a part is said to be: a frame as large as one may be crosses on it, cut to fit', async () => {
     for (const part of [undefined, 2000, 64]) {
       const { transport, right, writes } = narrow(LEAST)
       const a = dial(transport, { ...options, ...(part ? { part } : {}) })
-      const { heard, ended } = watched(listen(right, options))
+      const b = listen(right, options)
+      const { heard, ended } = watched(b)
+      const origins: unknown[] = []
+      b.onFrame((_frame, _cause, gotOrigin) => { origins.push(gotOrigin) })
       // And one short enough to cross whole, beside the longest cause there may be.
       const whole = tell('x')
-      // And one that would cross whole by itself, and not beside what caused it.
+      // And one that would cross whole by itself, and not beside what caused and originated it.
       const beside = tell('y'.repeat(900))
-      a.send(largest, { cause })
+      a.send(largest, { cause, origin })
       a.send(whole, { cause })
-      a.send(beside, { cause })
+      a.send(beside, { cause, origin })
       await until(() => heard.length === 3 || ended.length > 0)
       expect([part, ended]).toEqual([part, []])
       expect(heard).toEqual([{ frame: largest, cause }, { frame: whole, cause }, { frame: beside, cause }])
+      expect(origins).toEqual([origin, undefined, origin])
       expect([part, Math.max(...writes) <= LEAST]).toEqual([part, true])
     }
   })

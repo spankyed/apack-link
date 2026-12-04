@@ -15,7 +15,7 @@
 // what it is sent, what it hands over and how it ends, and finds the first of those the model could not have done.
 import { json, type Codec } from '../codec.js'
 import type { Frame } from '../frames.js'
-import type { Bye, Ending, Link, Prepared, Sending } from '../link.js'
+import type { Bye, Ending, Link, Origin, Prepared, Sending } from '../link.js'
 
 export interface Model {
   /** Puts a link under the model, before anything is sent on it or listens to it. What comes back is the link to use. */
@@ -61,8 +61,8 @@ const alike = (a: unknown, b: unknown): boolean => {
 /** Which view a frame is a result of, if it is one. */
 const viewOf = (frame: Frame): number | undefined => (frame.kind === 'shown' ? frame.id : undefined)
 
-/** A frame an end sent, as it crosses, with what caused it: each is told from every other by its number. */
-interface Sent { readonly number: number; readonly frame: Frame; readonly cause?: string }
+/** A frame an end sent, as it crosses, with what caused and originated it: each is told from every other by its number. */
+interface Sent { readonly number: number; readonly frame: Frame; readonly cause?: string; readonly origin?: Origin }
 
 /**
  * The queue from one end to another, as far as what was noted leaves it open. A result that took an earlier one's
@@ -72,10 +72,10 @@ interface Sent { readonly number: number; readonly frame: Frame; readonly cause?
 interface Way { queues: Sent[][] }
 
 /** Hands the first frame of a queue over as `frame`, each way the model could: every queue that leaves. */
-const taken = (queue: readonly Sent[], frame: Frame, cause: string | undefined): Sent[][] => {
+const taken = (queue: readonly Sent[], frame: Frame, cause: string | undefined, origin: Origin | undefined): Sent[][] => {
   const first = queue[0]
   if (!first) return []
-  const same = (one: Sent): boolean => one.cause === cause && alike(one.frame, frame)
+  const same = (one: Sent): boolean => one.cause === cause && alike(one.origin, origin) && alike(one.frame, frame)
   const left: Sent[][] = []
   if (same(first)) left.push(queue.slice(1))
   // The first is a view's result, and a later result of that view took its place, and the place of every one
@@ -112,40 +112,42 @@ export function model(options: ModelOptions = {}): Model {
   const crossed = (frame: Frame): Frame => codec.decode(codec.encode(frame)) as Frame
   const ends: End[] = []
   /** The last things that happened, in order, for saying what led to something: put into words only if asked for. */
-  const log: Array<{ readonly who: string; readonly did: string; readonly what: unknown; readonly cause?: string }> = []
-  const notes = (who: string, did: string, what: unknown, cause?: string): void => {
-    log.push({ who, did, what, ...(cause === undefined ? {} : { cause }) })
+  const log: Array<{ readonly who: string; readonly did: string; readonly what: unknown; readonly cause?: string; readonly origin?: Origin }> = []
+  const notes = (who: string, did: string, what: unknown, cause?: string, origin?: Origin): void => {
+    log.push({ who, did, what, ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }) })
     if (log.length > 12) log.shift()
   }
-  const said = (frame: unknown, cause?: string): string => {
+  const said = (frame: unknown, cause?: string, origin?: Origin): string => {
     let text: string
     try { text = JSON.stringify(frame) } catch { text = String((frame as { kind?: unknown }).kind) }
-    return cause === undefined ? text : `${text}, caused by ${JSON.stringify(cause)}`
+    if (cause !== undefined) text = `${text}, caused by ${JSON.stringify(cause)}`
+    if (origin !== undefined) text = `${text}, from ${JSON.stringify(origin)}`
+    return text
   }
-  const led = (): string => `\n  after:\n    ${log.map((one) => `${one.who} ${one.did} ${said(one.what, one.cause)}`).join('\n    ')}`
+  const led = (): string => `\n  after:\n    ${log.map((one) => `${one.who} ${one.did} ${said(one.what, one.cause, one.origin)}`).join('\n    ')}`
   let broken: string | undefined
   const breaks = (what: string): void => { broken ??= `${what}${led()}` }
   let sends = 0
 
-  const sent = (by: End, frame: Frame, cause: string | undefined): void => {
-    notes(by.name, 'sent', frame, cause)
-    const one: Sent = { number: ++sends, frame, ...(cause === undefined ? {} : { cause }) }
+  const sent = (by: End, frame: Frame, cause: string | undefined, origin: Origin | undefined): void => {
+    notes(by.name, 'sent', frame, cause, origin)
+    const one: Sent = { number: ++sends, frame, ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }) }
     by.out.push(one)
     for (const to of ends) {
       const way = to.from.get(by)
       if (way) for (const queue of way.queues) queue.push(one)
     }
   }
-  const handed = (to: End, frame: Frame, cause: string | undefined): void => {
-    notes(to.name, 'was handed', frame, cause)
+  const handed = (to: End, frame: Frame, cause: string | undefined, origin: Origin | undefined): void => {
+    notes(to.name, 'was handed', frame, cause, origin)
     if (to.ended) { breaks(`${to.name} was handed a frame after it ended`); return }
     to.heard++
     // Whoever could not have sent this is not who this end is talking to.
     for (const [by, way] of [...to.from]) {
-      way.queues = each(way.queues.flatMap((queue) => taken(queue, frame, cause)))
+      way.queues = each(way.queues.flatMap((queue) => taken(queue, frame, cause, origin)))
       if (!way.queues.length) to.from.delete(by)
     }
-    if (!to.from.size) breaks(`${to.name} was handed a frame that is not the next one any end sent it: ${said(frame, cause)}`)
+    if (!to.from.size) breaks(`${to.name} was handed a frame that is not the next one any end sent it: ${said(frame, cause, origin)}`)
   }
   const ended = (end: End, ending: Ending): void => {
     notes(end.name, 'ended', ending)
@@ -193,30 +195,40 @@ export function model(options: ModelOptions = {}): Model {
       }
       ends.push(end)
       // As it was handed over, and not as it would cross again: what crossing would put right is looked at too.
-      link.onFrame((frame, cause) => handed(end, frame, cause))
+      link.onFrame((frame, cause, origin) => handed(end, frame, cause, origin))
       link.onEnd((ending) => ended(end, ending))
-      /** What each frame prepared was, as it crosses, and what caused it, until it is sent. */
-      const prepared = new WeakMap<Prepared, { readonly frame: Frame; readonly cause?: string }>()
-      const noted = (frame: Frame, cause: string | undefined): { readonly frame: Frame; readonly cause?: string } => ({ frame: crossed(frame), ...(cause === undefined ? {} : { cause }) })
+      /** What each frame prepared was, as it crosses, and what caused and originated it, until it is sent. */
+      const prepared = new WeakMap<Prepared, { readonly frame: Frame; readonly cause?: string; readonly origin?: Origin }>()
+      const copyOrigin = (origin: Origin): Origin => ({
+        from: origin.from,
+        ...(origin.step === undefined ? {} : { step: origin.step }),
+        ...(origin.opId === undefined ? {} : { opId: origin.opId }),
+        ...(origin.ref === undefined ? {} : { ref: origin.ref }),
+      })
+      const noted = (frame: Frame, cause: string | undefined, origin: Origin | undefined): { readonly frame: Frame; readonly cause?: string; readonly origin?: Origin } => ({
+        frame: crossed(frame),
+        ...(cause === undefined ? {} : { cause }),
+        ...(origin === undefined ? {} : { origin: copyOrigin(origin) }),
+      })
       return {
         ...link,
         prepare: (frame, how) => {
           const token = link.prepare(frame, how)
-          prepared.set(token, noted(frame, how?.cause))
+          prepared.set(token, noted(frame, how?.cause, how?.origin))
           return token
         },
         send: ((what: Frame | Prepared, how?: Sending) => {
           // Noted as it was when it was sent, and only once the link has taken it: one refused was never sent, and
           // is refused by the link, as it refuses it. One the link ended on was not sent either.
-          let one: { readonly frame: Frame; readonly cause?: string } | undefined
+          let one: { readonly frame: Frame; readonly cause?: string; readonly origin?: Origin } | undefined
           if ('prepared' in what) {
             one = prepared.get(what)
             prepared.delete(what)
-          } else try { one = noted(what, how?.cause) } catch { /* the link's to refuse */ }
+          } else try { one = noted(what, how?.cause, how?.origin) } catch { /* the link's to refuse */ }
           const was = end.ended
           if ('prepared' in what) link.send(what)
           else link.send(what, how)
-          if (one && !was && !end.ended) sent(end, one.frame, one.cause)
+          if (one && !was && !end.ended) sent(end, one.frame, one.cause, one.origin)
         }) as Link['send'],
         close: (bye) => {
           if (bye && !end.ended) end.byes.push(bye)
@@ -238,7 +250,7 @@ export function model(options: ModelOptions = {}): Model {
         // Or what it sent was all for another, which was handed it and has gone.
         if (!paired({ end, by })) continue
         const left = way.queues.reduce((least, queue) => (queue.length < least.length ? queue : least))
-        if (left.length) throw new Error(`Not what the model does: at rest, ${end.name} has not been handed what ${by.name} sent it: ${left.map((one) => said(one.frame, one.cause)).join(', ')}`)
+        if (left.length) throw new Error(`Not what the model does: at rest, ${end.name} has not been handed what ${by.name} sent it: ${left.map((one) => said(one.frame, one.cause, one.origin)).join(', ')}`)
       }
     },
   }

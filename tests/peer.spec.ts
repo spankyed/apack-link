@@ -344,22 +344,27 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     const releaseViews: Array<() => void> = []
 
     const toBackend = join(a, desk().port)
-    join(b, {
+    const backendDesk = desk({
       tell: (_to, _event, how) => { gotTell.push(how) },
-      ask: (_to, _name, _args, heard, ended, how) => {
-        gotAsk.push(how)
-        heard('p1', { cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } })
-        ended({ ok: true, value: 'done' }, { origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } })
-        return () => {}
+      ask: (asked) => {
+        gotAsk.push({ ...(asked.cause === undefined ? {} : { cause: asked.cause }), ...(asked.origin === undefined ? {} : { origin: asked.origin }) })
+        asked.heard('p1', { cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } })
+        asked.ended({ ok: true, value: 'done' }, { origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } })
       },
-      follow: (_feature, _view, _args, shown, _over, how) => {
-        gotFollow.push(how)
-        shown('v1', { origin: { from: 'be-1', step: 12, opId: 3, ref: 'svc' } })
-        return { stop: () => {}, caughtUp: (then) => { releaseViews.push(then) } }
+      follow: (viewed) => {
+        gotFollow.push({ ...(viewed.cause === undefined ? {} : { cause: viewed.cause }), ...(viewed.origin === undefined ? {} : { origin: viewed.origin }) })
+        if (viewed.view === 'missing') {
+          viewed.over({ kind: 'gone', message: 'no view' }, { cause: 'c-over', origin: { from: 'be-1', step: 13, opId: 4, ref: 'svc' } })
+          return
+        }
+        viewed.shown('v1', { origin: { from: 'be-1', step: 12, opId: 3, ref: 'svc' } })
+        return { caughtUp: (then) => { releaseViews.push(then) } }
       },
     })
+    join(b, backendDesk.port)
 
     const shownHow: unknown[] = []
+    const overHow: unknown[] = []
     const view = toBackend.follow(
       'f',
       'v',
@@ -367,6 +372,14 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
       (_u, how) => { shownHow.push(how) },
       () => {},
       { origin: { from: 'win-1', step: 1, opId: 1, ref: 'panel' } },
+    )
+    toBackend.follow(
+      'f',
+      'missing',
+      {},
+      () => {},
+      (_failure, how) => { overHow.push(how) },
+      { origin: { from: 'win-1', step: 5, opId: 5, ref: 'panel' } },
     )
     // Whole frame with both cause and origin, plus chunked frame (> 64 bytes) with origin.
     toBackend.tell('svc', { type: 'PING' }, { cause: 'traceparent', origin: { from: 'win-1', step: 2, ref: 'panel' } })
@@ -386,13 +399,26 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     for (const release of releaseViews) release()
     await turn()
 
-    expect(gotFollow).toEqual([{ origin: { from: 'win-1', step: 1, opId: 1, ref: 'panel' } }])
+    expect(gotFollow).toEqual([
+      { origin: { from: 'win-1', step: 1, opId: 1, ref: 'panel' } },
+      { origin: { from: 'win-1', step: 5, opId: 5, ref: 'panel' } },
+    ])
     expect(gotTell).toEqual([
       { cause: 'traceparent', origin: { from: 'win-1', step: 2, ref: 'panel' } },
       { origin: { from: 'win-1', step: 3, ref: 'panel' } },
     ])
     expect(gotAsk).toEqual([{ cause: 'ask-cause', origin: { from: 'win-1', step: 4, opId: 9, ref: 'panel' } }])
+    expect(backendDesk.told.map((t) => t.origin)).toEqual([
+      { from: 'win-1', step: 2, ref: 'panel' },
+      { from: 'win-1', step: 3, ref: 'panel' },
+    ])
+    expect(backendDesk.asks.map((x) => x.origin)).toEqual([{ from: 'win-1', step: 4, opId: 9, ref: 'panel' }])
+    expect(backendDesk.views.map((v) => v.origin)).toEqual([
+      { from: 'win-1', step: 1, opId: 1, ref: 'panel' },
+      { from: 'win-1', step: 5, opId: 5, ref: 'panel' },
+    ])
     expect(shownHow).toEqual([{ origin: { from: 'be-1', step: 12, opId: 3, ref: 'svc' } }])
+    expect(overHow).toEqual([{ cause: 'c-over', origin: { from: 'be-1', step: 13, opId: 4, ref: 'svc' } }])
     expect(progHow).toEqual([{ cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } }])
     expect(endHow).toEqual([{ origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } }])
     expect(traffic.some((t) => (t as { origin?: { from?: string } }).origin?.from === 'win-1')).toBe(true)

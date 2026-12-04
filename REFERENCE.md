@@ -292,9 +292,9 @@ LEAST: number
 interface Link {
   /**
    * Sends a frame, or one this link prepared. Throws if the frame cannot be sent, having sent nothing and taken no
-   * number: that one frame is refused, and the link goes on. A `TypeError` for one that cannot be encoded,
-   * and a `RangeError` for one larger, with its cause, than `bound.frame`, or whose cause is longer than 1024
-   * bytes. While there is no connection it waits,
+   * number: that one frame is refused, and the link goes on. A `TypeError` for one that cannot be encoded or has
+   * invalid metadata, and a `RangeError` for one larger, with its cause and origin, than `bound.frame`, whose cause is
+   * longer than 1024 bytes, or whose origin is longer than 256 bytes. While there is no connection it waits,
    * and leaves on the next. After the link has closed it sends nothing.
    */
   send(frame: Frame, how?: Sending): void
@@ -411,7 +411,7 @@ interface Options {
   /**
    * `kept`: how much sent and not yet taken there may be before a link stops numbering what is sent, counted as
    * well against what the transport says it has not yet written. `waiting`: how much may wait to be numbered
-   * before the link ends `overrun`. `frame`: how many bytes one frame and its cause may be, past which it is
+   * before the link ends `overrun`. `frame`: how many bytes one frame and its cause and origin may be, past which it is
    * refused where it is sent; 64 MiB unless given, and 1024 at least.
    */
   bound?: { readonly kept?: Partial<Size>; readonly waiting?: Partial<Size>; readonly frame?: number }
@@ -443,11 +443,15 @@ interface Options {
 
 ### `Origin`
 
-Structured, payload-free sender and correlation metadata carried alongside a numbered frame, independent of `cause`:
+Structured, payload-free sender and correlation metadata carried alongside a numbered frame, independent of `cause`,
+up to 256 encoded bytes:
 - `from`: opaque sender identity (system id or host-assigned sender token; non-empty string).
 - `step`: sender step number that emitted this frame (non-negative safe integer), when emitted by a state kernel.
 - `opId`: sender's local operation id (non-negative safe integer), for correlating asks, progress, answers, and follows.
 - `ref`: optional sender state ref for native host attribution.
+
+`origin` is peer-supplied and unauthenticated: hosts must not rely on `origin.from` for authorization, and forwarding
+an inbound `how` object carries the remote `origin` through unless replaced or omitted.
 
 ```ts
 interface Origin {
@@ -506,7 +510,7 @@ interface Port {
 
 ### `Prepared`
 
-A frame encoded by a link, to be sent by it later: what `prepare` returns. It says the frame's kind and encoded byte size (including cause), and nothing else.
+A frame encoded by a link, to be sent by it later: what `prepare` returns. It says the frame's kind and encoded byte size (including cause and origin), and nothing else.
 
 ```ts
 interface Prepared {
@@ -531,7 +535,7 @@ interface Reopen { readonly clock: Clock; readonly first?: number; readonly most
 ### `Sending`
 
 How a frame is sent: what caused it (`cause`, a short text up to 1024 encoded bytes), structured sender/correlation
-metadata (`origin`, up to 1024 encoded bytes), and whether it is private.
+metadata (`origin`, up to 256 encoded bytes), and whether it is private.
 
 ```ts
 interface Sending { readonly cause?: string; readonly origin?: Origin; readonly private?: boolean }
@@ -692,6 +696,7 @@ interface Asked {
   readonly name: string
   readonly args: unknown
   readonly cause?: string
+  readonly origin?: Origin
   heard(update: unknown, how?: Sending): void
   ended(outcome: Outcome, how?: Sending): void
   /** How many times it was told whoever asked has gone. */
@@ -741,7 +746,7 @@ desk(does?: { tell?(to: string, event: unknown, how?: Sending): void; ask?(asked
 ```ts
 interface Desk {
   readonly port: Port
-  readonly told: Array<{ to: string; event: unknown; cause?: string }>
+  readonly told: Array<{ to: string; event: unknown; cause?: string; origin?: Origin }>
   readonly asks: Asked[]
   readonly views: Viewed[]
 }
@@ -1013,6 +1018,7 @@ interface Viewed {
   readonly view: string
   readonly args: unknown
   readonly cause?: string
+  readonly origin?: Origin
   shown(update: unknown, how?: Sending): void
   over(failure: Failure, how?: Sending): void
   /** How many times it was stopped. */

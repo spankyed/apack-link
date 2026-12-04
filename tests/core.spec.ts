@@ -214,7 +214,7 @@ describe('a step', () => {
 describe('what is around a frame', () => {
   const codecs = [['JSON', json], ['msgpack', msgpack]] as const
   /** What a link counts on being around a thing numbered: all of the least it is carried on but a part, a cause, an origin and the batch's two. */
-  const counted = LEAST - 16 - 1024 - 1024 - 2
+  const counted = LEAST - 16 - 1024 - 256 - 2
 
   it('is, in JSON, a first part that is private and has a cause and an origin, with three numbers as long as a count is: 112 bytes', () => {
     const count = Number.MAX_SAFE_INTEGER
@@ -263,7 +263,7 @@ describe('what is around a frame', () => {
       const written: number[] = []
       for (let sent = 0; sent < 3; sent++) {
         const cause = random(3) ? 'c'.repeat(random(4) ? random(1022) : 1021) : undefined
-        const origin = random(3) ? { from: 's'.repeat(1 + (random(4) ? random(980) : 980)), step: random(100), opId: random(50) } : undefined
+        const origin = random(3) ? { from: 's'.repeat(1 + (random(4) ? random(215) : 215)), step: random(100), opId: random(50) } : undefined
         const one = ready(set, { kind: 'tell', to: 'x', event: text(random(2) ? 40 : 4000) }, { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), ...(random(2) ? { private: true } : {}) })
         step(state, { is: 'send', one, backlog: 0 })
       }
@@ -295,7 +295,23 @@ describe('wire origin metadata', () => {
     expect(() => ready(set, frame, { origin: { from: 's1', step: -1 } })).toThrow(TypeError)
     expect(() => ready(set, frame, { origin: { from: 's1', opId: 1.5 } })).toThrow(TypeError)
     expect(() => ready(set, frame, { origin: { from: 's1', extra: true } as never })).toThrow(TypeError)
+    // Exact 256-byte boundary passes (`{"from":"` + 245 chars + `"}` = 256 bytes); 257+ throws RangeError.
+    expect(() => ready(set, frame, { origin: { from: 'x'.repeat(245) } })).not.toThrow()
+    expect(() => ready(set, frame, { origin: { from: 'x'.repeat(246) } })).toThrow(RangeError)
     expect(() => ready(set, frame, { origin: { from: 'x'.repeat(1020) } })).toThrow(RangeError)
+
+    // Pre-encode length guard rejects huge strings before calling codec.encode on origin.
+    let originEncodeCalls = 0
+    const trackedCodec = {
+      ...json,
+      encode: (value: unknown) => {
+        if (typeof value === 'object' && value !== null && 'from' in value) originEncodeCalls++
+        return json.encode(value)
+      },
+    }
+    const trackedSet = setup({ role: 'dials', connections: 'one', session: 'a', codec: trackedCodec })
+    expect(() => ready(trackedSet, frame, { origin: { from: 'x'.repeat(300) } })).toThrow(RangeError)
+    expect(originEncodeCalls).toBe(0)
 
     const mutable = { from: 'win-1', step: 3, opId: 7, ref: 'panel' }
     const prepared = ready(set, frame, { cause: 'trace', origin: mutable })
@@ -304,10 +320,11 @@ describe('wire origin metadata', () => {
     expect(prepared.about.cause).toBe('trace')
   })
 
-  it('rejects malformed or oversized inbound origin and continuation-part origin as not a frame', () => {
+  it('rejects malformed or oversized inbound origin, broken codec encode, and continuation-part origin as not a frame', () => {
     const bad = [
       JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: '' } }]),
       JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', extra: 1 } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 'x'.repeat(246) } }]),
       JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 'x'.repeat(1020) } }]),
     ]
     const greet = JSON.stringify([{ link: 1, session: 'b', taken: 0 }])
@@ -320,6 +337,22 @@ describe('wire origin metadata', () => {
       const effects = step(state, { is: 'data', on: 1, message, backlog: 0 })
       expect(effects.some((e) => e.do === 'ended' && e.ending.why === 'not a frame')).toBe(true)
     }
+
+    // A custom codec throwing while measuring inbound origin ends the link `not a frame` instead of escaping step().
+    const throwingCodec = {
+      ...json,
+      encode: (value: unknown) => {
+        if (typeof value === 'object' && value !== null && 'from' in value) throw new TypeError('cannot encode origin')
+        return json.encode(value)
+      },
+    }
+    const throwSet = setup({ role: 'dials', connections: 'one', session: 'a', codec: throwingCodec })
+    const throwStep = core(throwSet)
+    const throwState = start()
+    throwStep(throwState, { is: 'carry', on: 1 })
+    throwStep(throwState, { is: 'data', on: 1, message: greet, backlog: 0 })
+    const throwEffects = throwStep(throwState, { is: 'data', on: 1, message: JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1' } }]), backlog: 0 })
+    expect(throwEffects.some((e) => e.do === 'ended' && e.ending.why === 'not a frame')).toBe(true)
 
     // Continuation parts must not carry origin.
     const set = setup({ role: 'dials', connections: 'one', session: 'a' })
