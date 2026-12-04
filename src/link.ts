@@ -8,12 +8,12 @@
 //
 // What a listener throws is never the link's. Every listener is still called and every frame of a batch still
 // taken, and what was thrown is handed to `thrown`, or thrown again in a turn of its own.
-import { core, firstOf, isHello, isObject, LEAST, LINK, rawLimitOf, ready, setup, start, type Bye, type Effect, type Ending, type Event, type Hello, type Lost, type Ready, type Sending, type Size, type Traffic } from './core.js'
+import { core, firstOf, isHello, isObject, LEAST, LINK, rawLimitOf, ready, setup, start, type Bye, type Effect, type Ending, type Event, type Hello, type Lost, type Origin, type Ready, type Sending, type Size, type Traffic } from './core.js'
 import { json, type Codec } from './codec.js'
 import type { Frame } from './frames.js'
 import { once, type Message, type Transport } from './transport.js'
 
-export { LEAST, LINK, type Bye, type Ending, type Sending, type Size, type Traffic } from './core.js'
+export { LEAST, LINK, type Bye, type Ending, type Origin, type Sending, type Size, type Traffic } from './core.js'
 
 export interface Link {
   /**
@@ -32,11 +32,11 @@ export interface Link {
    */
   prepare(frame: Frame, how?: Sending): Prepared
   /**
-   * Called with each frame the other end sent, in the order it sent them, once each, with what caused it. One that
-   * throws stops nothing: the others are called, the frames after it are taken, and what it threw goes to `thrown`.
-   * Returns what stops calling it.
+   * Called with each frame the other end sent, in the order it sent them, once each, with what caused and originated
+   * it. One that throws stops nothing: the others are called, the frames after it are taken, and what it threw goes
+   * to `thrown`. Returns what stops calling it.
    */
-  onFrame(heard: (frame: Frame, cause?: string) => void): () => void
+  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin) => void): () => void
   /** Called with each frame as it is numbered to go out and as it is taken in, as a tap sees it. Returns what stops calling it. */
   onTraffic(seen: (traffic: Traffic) => void): () => void
   /** Called once, when the link has closed, with why. One that throws does not keep the others from being called. Returns what stops calling it. */
@@ -228,7 +228,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       after?.()
     }
   }
-  const hears: Array<Registered<(frame: Frame, cause?: string) => void>> = []
+  const hears: Array<Registered<(frame: Frame, cause?: string, origin?: Origin) => void>> = []
   const taps: Array<Registered<(traffic: Traffic) => void>> = []
   const ends: Array<Registered<(ending: Ending) => void>> = []
   /** Each connection the end may still say something of, by the number it was told to the end with. */
@@ -317,7 +317,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       }
       case 'hand':
         if (effect.traffic) tap(effect.traffic)
-        for (const entry of [...hears]) if (entry.active) try { entry.fn(effect.frame, effect.cause) } catch (error) { report(error) }
+        for (const entry of [...hears]) if (entry.active) try { entry.fn(effect.frame, effect.cause, effect.origin) } catch (error) { report(error) }
         return
       case 'traffic':
         tap(effect.traffic)

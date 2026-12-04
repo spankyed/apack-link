@@ -213,15 +213,15 @@ describe('a step', () => {
 
 describe('what is around a frame', () => {
   const codecs = [['JSON', json], ['msgpack', msgpack]] as const
-  /** What a link counts on being around a thing numbered: all of the least it is carried on but a part, a cause and the batch's two. */
-  const counted = LEAST - 16 - 1024 - 2
+  /** What a link counts on being around a thing numbered: all of the least it is carried on but a part, a cause, an origin and the batch's two. */
+  const counted = LEAST - 16 - 1024 - 1024 - 2
 
-  it('is, in JSON, a first part that is private and has a cause, with three numbers as long as a count is: 102 bytes', () => {
+  it('is, in JSON, a first part that is private and has a cause and an origin, with three numbers as long as a count is: 112 bytes', () => {
     const count = Number.MAX_SAFE_INTEGER
-    const longest = JSON.stringify({ seq: count, part: count, of: count, data: '', cause: '', private: true })
-    expect(around(json)).toBe(longest.length - 4)
-    expect(around(json)).toBe(102)
-    expect(counted).toBe(102)
+    const longest = JSON.stringify({ seq: count, part: count, of: count, data: '', cause: '', origin: '', private: true })
+    expect(around(json)).toBe(longest.length - 6)
+    expect(around(json)).toBe(112)
+    expect(counted).toBe(112)
   })
 
   it('is no more in msgpack, and an end is not set with a codec that puts more', () => {
@@ -263,7 +263,8 @@ describe('what is around a frame', () => {
       const written: number[] = []
       for (let sent = 0; sent < 3; sent++) {
         const cause = random(3) ? 'c'.repeat(random(4) ? random(1022) : 1021) : undefined
-        const one = ready(set, { kind: 'tell', to: 'x', event: text(random(2) ? 40 : 4000) }, { ...(cause === undefined ? {} : { cause }), ...(random(2) ? { private: true } : {}) })
+        const origin = random(3) ? { from: 's'.repeat(1 + (random(4) ? random(980) : 980)), step: random(100), opId: random(50) } : undefined
+        const one = ready(set, { kind: 'tell', to: 'x', event: text(random(2) ? 40 : 4000) }, { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), ...(random(2) ? { private: true } : {}) })
         step(state, { is: 'send', one, backlog: 0 })
       }
       for (const effect of step(state, { is: 'turn', on: 1 })) if (effect.do === 'write') written.push(...effect.messages.map(sizeOf))
@@ -272,8 +273,10 @@ describe('what is around a frame', () => {
       expect(Math.max(...written)).toBeLessThanOrEqual(takes)
       for (let at = state.keptHead; at < state.kept.length; at++) {
         const unit = state.kept[at]!
-        const said = codec.decode(unit.encoded) as { frame?: unknown; data?: unknown; cause?: string }
-        const held = sizeOf(codec.encode('frame' in said ? said.frame : said.data)) + (said.cause === undefined ? 0 : sizeOf(codec.encode(said.cause)))
+        const said = codec.decode(unit.encoded) as { frame?: unknown; data?: unknown; cause?: string; origin?: unknown }
+        const held = sizeOf(codec.encode('frame' in said ? said.frame : said.data))
+          + (said.cause === undefined ? 0 : sizeOf(codec.encode(said.cause)))
+          + (said.origin === undefined ? 0 : sizeOf(codec.encode(said.origin)))
         expect(unit.size - held).toBeLessThanOrEqual(counted)
         expect(unit.size + 2).toBeLessThanOrEqual(takes)
         longest = Math.max(longest, unit.size + 2 - takes)
@@ -281,5 +284,51 @@ describe('what is around a frame', () => {
     }
     // And the room is used: something numbered came within a few bytes of all that is taken.
     expect(longest).toBeGreaterThan(-40)
+  })
+})
+
+describe('wire origin metadata', () => {
+  it('validates origin synchronously in ready() before numbering and copies it to isolate later mutations', () => {
+    const set = setup({ role: 'dials', connections: 'one', session: 'a' })
+    const frame = { kind: 'tell', to: 'x', event: 'hi' } as const
+    expect(() => ready(set, frame, { origin: { from: '' } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', step: -1 } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', opId: 1.5 } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', extra: true } as never })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 'x'.repeat(1020) } })).toThrow(RangeError)
+
+    const mutable = { from: 'win-1', step: 3, opId: 7, ref: 'panel' }
+    const prepared = ready(set, frame, { cause: 'trace', origin: mutable })
+    mutable.from = 'mutated'
+    expect(prepared.about.origin).toEqual({ from: 'win-1', step: 3, opId: 7, ref: 'panel' })
+    expect(prepared.about.cause).toBe('trace')
+  })
+
+  it('rejects malformed or oversized inbound origin and continuation-part origin as not a frame', () => {
+    const bad = [
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: '' } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', extra: 1 } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 'x'.repeat(1020) } }]),
+    ]
+    const greet = JSON.stringify([{ link: 1, session: 'b', taken: 0 }])
+    for (const message of bad) {
+      const set = setup({ role: 'dials', connections: 'one', session: 'a' })
+      const step = core(set)
+      const state = start()
+      step(state, { is: 'carry', on: 1 })
+      step(state, { is: 'data', on: 1, message: greet, backlog: 0 })
+      const effects = step(state, { is: 'data', on: 1, message, backlog: 0 })
+      expect(effects.some((e) => e.do === 'ended' && e.ending.why === 'not a frame')).toBe(true)
+    }
+
+    // Continuation parts must not carry origin.
+    const set = setup({ role: 'dials', connections: 'one', session: 'a' })
+    const step = core(set)
+    const state = start()
+    step(state, { is: 'carry', on: 1 })
+    step(state, { is: 'data', on: 1, message: greet, backlog: 0 })
+    step(state, { is: 'data', on: 1, message: JSON.stringify([{ seq: 1, part: 0, of: 2, data: '{"kind":"tell",', origin: { from: 's1', step: 1 } }]), backlog: 0 })
+    const effects = step(state, { is: 'data', on: 1, message: JSON.stringify([{ seq: 2, part: 1, of: 2, data: '"to":"x","event":1}', origin: { from: 's1', step: 1 } }]), backlog: 0 })
+    expect(effects.some((e) => e.do === 'ended' && e.ending.why === 'not a frame')).toBe(true)
   })
 })

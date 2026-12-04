@@ -330,4 +330,73 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     for (let i = 0; i < total; i++) expect(received[i]).toBe(i)
     view.stop()
   })
+
+  it('round-trips origin alongside cause across tell, ask/progress/answer, follow/shown/over, chunked frames, and hold', async () => {
+    const [left, right] = memoryPair()
+    const a = dial(left, { part: 64 })
+    const b = listen(right, { part: 64 })
+    const traffic: unknown[] = []
+    a.onTraffic((t) => { traffic.push(t) })
+
+    const gotTell: unknown[] = []
+    const gotAsk: unknown[] = []
+    const gotFollow: unknown[] = []
+    const releaseViews: Array<() => void> = []
+
+    const toBackend = join(a, desk().port)
+    join(b, {
+      tell: (_to, _event, how) => { gotTell.push(how) },
+      ask: (_to, _name, _args, heard, ended, how) => {
+        gotAsk.push(how)
+        heard('p1', { cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } })
+        ended({ ok: true, value: 'done' }, { origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } })
+        return () => {}
+      },
+      follow: (_feature, _view, _args, shown, _over, how) => {
+        gotFollow.push(how)
+        shown('v1', { origin: { from: 'be-1', step: 12, opId: 3, ref: 'svc' } })
+        return { stop: () => {}, caughtUp: (then) => { releaseViews.push(then) } }
+      },
+    })
+
+    const shownHow: unknown[] = []
+    const view = toBackend.follow(
+      'f',
+      'v',
+      {},
+      (_u, how) => { shownHow.push(how) },
+      () => {},
+      { origin: { from: 'win-1', step: 1, opId: 1, ref: 'panel' } },
+    )
+    // Whole frame with both cause and origin, plus chunked frame (> 64 bytes) with origin.
+    toBackend.tell('svc', { type: 'PING' }, { cause: 'traceparent', origin: { from: 'win-1', step: 2, ref: 'panel' } })
+    toBackend.tell('svc', { type: 'BIG', pad: 'x'.repeat(200) }, { origin: { from: 'win-1', step: 3, ref: 'panel' } })
+
+    const progHow: unknown[] = []
+    const endHow: unknown[] = []
+    toBackend.ask(
+      'svc',
+      'DO',
+      {},
+      (_u, how) => { progHow.push(how) },
+      (_o, how) => { endHow.push(how) },
+      { cause: 'ask-cause', origin: { from: 'win-1', step: 4, opId: 9, ref: 'panel' } },
+    )
+    await turn()
+    for (const release of releaseViews) release()
+    await turn()
+
+    expect(gotFollow).toEqual([{ origin: { from: 'win-1', step: 1, opId: 1, ref: 'panel' } }])
+    expect(gotTell).toEqual([
+      { cause: 'traceparent', origin: { from: 'win-1', step: 2, ref: 'panel' } },
+      { origin: { from: 'win-1', step: 3, ref: 'panel' } },
+    ])
+    expect(gotAsk).toEqual([{ cause: 'ask-cause', origin: { from: 'win-1', step: 4, opId: 9, ref: 'panel' } }])
+    expect(shownHow).toEqual([{ origin: { from: 'be-1', step: 12, opId: 3, ref: 'svc' } }])
+    expect(progHow).toEqual([{ cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } }])
+    expect(endHow).toEqual([{ origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } }])
+    expect(traffic.some((t) => (t as { origin?: { from?: string } }).origin?.from === 'win-1')).toBe(true)
+    expect(traffic.some((t) => (t as { origin?: { from?: string } }).origin?.from === 'be-1')).toBe(true)
+    view.stop()
+  })
 })

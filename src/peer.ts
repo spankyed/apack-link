@@ -390,8 +390,11 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
     }
   }
 
-  link.onFrame((frame, cause) => {
-    const how: Sending | undefined = cause === undefined ? undefined : { cause }
+  link.onFrame((frame, cause, origin) => {
+    const how: Sending | undefined =
+      cause === undefined && origin === undefined
+        ? undefined
+        : { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }) }
     switch (frame.kind) {
       case 'tell': mine.tell(frame.to, frame.event, how); return
       case 'ask':

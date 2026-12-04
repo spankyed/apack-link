@@ -89,10 +89,24 @@ export type Ending =
 export interface Size { readonly frames: number; readonly size: number }
 
 /**
- * How a frame is sent: what caused it, a short text the kernel makes and a link never reads, 1024 bytes at most as
- * it crosses; and whether it is private.
+ * Structured, payload-free sender and correlation metadata carried alongside a numbered frame, independent of `cause`:
+ * - `from`: opaque sender identity (system id or host-assigned sender token; non-empty string).
+ * - `step`: sender step number that emitted this frame (non-negative safe integer), when emitted by a state kernel.
+ * - `opId`: sender's local operation id (non-negative safe integer), for correlating asks, progress, answers, and follows.
+ * - `ref`: optional sender state ref for native host attribution.
  */
-export interface Sending { readonly cause?: string; readonly private?: boolean }
+export interface Origin {
+  readonly from: string
+  readonly step?: number
+  readonly opId?: number
+  readonly ref?: string
+}
+
+/**
+ * How a frame is sent: what caused it (`cause`, a short text up to 1024 encoded bytes), structured sender/correlation
+ * metadata (`origin`, up to 1024 encoded bytes), and whether it is private.
+ */
+export interface Sending { readonly cause?: string; readonly origin?: Origin; readonly private?: boolean }
 
 /**
  * A frame crossing, as a tap sees it: never what it carries. `name` is a tell's `to`, an ask's name or a view's
@@ -106,9 +120,10 @@ export type Traffic =
     readonly kind: Frame['kind']
     readonly id?: number
     readonly name?: string
-    /** How many bytes it is as it crosses, numbered, with its cause: for a frame in parts, all of its parts. */
+    /** How many bytes it is as it crosses, numbered, with its cause and origin: for a frame in parts, all of its parts. */
     readonly size: number
     readonly cause?: string
+    readonly origin?: Origin
   }
   | { readonly direction: 'out' | 'in'; readonly seq: number; readonly private: true; readonly size: number }
 
@@ -166,11 +181,11 @@ const SMALLEST = 1024
 export function around(codec: Codec): number {
   const count = codec.encode(Number.MAX_SAFE_INTEGER)
   const none = codec.encode('')
-  return sizeOf(codec.record([['seq', count], ['part', count], ['of', count], ['data', none], ['cause', none], ['private', codec.encode(true)]])) - 2 * sizeOf(none)
+  return sizeOf(codec.record([['seq', count], ['part', count], ['of', count], ['data', none], ['cause', none], ['origin', none], ['private', codec.encode(true)]])) - 3 * sizeOf(none)
 }
 /**
- * What may be around a frame or a part of one: what JSON puts there at the most, 102 bytes, which is
- * `{"seq":,"part":,"of":,"data":,"cause":,"private":true}` and three numbers of sixteen digits. A link counts on
+ * What may be around a frame or a part of one: what JSON puts there at the most, 112 bytes, which is
+ * `{"seq":,"part":,"of":,"data":,"cause":,"origin":,"private":true}` and three numbers of sixteen digits. A link counts on
  * no more, so that what it cuts to fit does fit, and an end is not set with a codec that puts more.
  */
 const AROUND = around(json)
@@ -182,12 +197,14 @@ const SPARE = 8
 const TRIES = 6
 /** How many bytes what caused a frame may be, as it crosses: it is a short text, and it crosses whole beside a frame or its first part. */
 const CAUSE = 1024
+/** How many bytes a frame's structured origin may be, as it crosses: it crosses whole beside a frame or its first part. */
+const ORIGIN = 1024
 /**
  * The shortest message a link is carried on at all: one that holds the shortest part there is, the longest cause
- * there may be beside it, what is put around them, and the batch's own two. On anything that takes this, and on
- * an end that says it does, a link cuts what it sends to fit.
+ * and origin there may be beside it, what is put around them, and the batch's own two. On anything that takes this,
+ * and on an end that says it does, a link cuts what it sends to fit.
  */
-export const LEAST = SHORTEST + CAUSE + AROUND + 2
+export const LEAST = SHORTEST + CAUSE + ORIGIN + AROUND + 2
 
 /** How long a link waits to open a connection after the first that did not hold, and the most it waits. */
 const REOPEN_FIRST = 100
@@ -312,12 +329,31 @@ export function narrowest(state: State, after = 0): number {
   return Math.max(LEAST, longest + 2)
 }
 
+const ORIGIN_KEYS = new Set(['from', 'step', 'opId', 'ref'])
+/** Whether a value is a valid payload-free `Origin` metadata object. */
+export const isOrigin = (value: unknown): value is Origin =>
+  isObject(value)
+  && hasOnly(value, ORIGIN_KEYS)
+  && typeof value.from === 'string'
+  && value.from.length > 0
+  && (value.step === undefined || isCount(value.step))
+  && (value.opId === undefined || isCount(value.opId))
+  && (value.ref === undefined || typeof value.ref === 'string')
+
+const copyOrigin = (origin: Origin): Origin => ({
+  from: origin.from,
+  ...(origin.step === undefined ? {} : { step: origin.step }),
+  ...(origin.opId === undefined ? {} : { opId: origin.opId }),
+  ...(origin.ref === undefined ? {} : { ref: origin.ref }),
+})
+
 /** What a tap may be told of a frame. */
 interface About {
   readonly kind: Frame['kind']
   readonly id?: number
   readonly name?: string
   readonly cause?: string
+  readonly origin?: Origin
   readonly private: boolean
 }
 const aboutOf = (frame: Frame, how: Sending): About => ({
@@ -325,34 +361,49 @@ const aboutOf = (frame: Frame, how: Sending): About => ({
   ...('id' in frame ? { id: frame.id } : {}),
   ...(frame.kind === 'tell' ? { name: frame.to } : frame.kind === 'ask' ? { name: frame.name } : frame.kind === 'follow' ? { name: frame.view } : {}),
   ...(how.cause === undefined ? {} : { cause: how.cause }),
+  ...(how.origin === undefined ? {} : { origin: copyOrigin(how.origin) }),
   private: how.private === true,
 })
 /** A frame crossing, as a tap is told of it: of a private one, nothing but that it crossed. */
 const seen = (direction: 'out' | 'in', seq: number, size: number, about: About): Traffic => about.private
   ? { direction, seq, private: true, size }
-  : { direction, seq, kind: about.kind, ...(about.id === undefined ? {} : { id: about.id }), ...(about.name === undefined ? {} : { name: about.name }), size, ...(about.cause === undefined ? {} : { cause: about.cause }) }
+  : {
+    direction,
+    seq,
+    kind: about.kind,
+    ...(about.id === undefined ? {} : { id: about.id }),
+    ...(about.name === undefined ? {} : { name: about.name }),
+    size,
+    ...(about.cause === undefined ? {} : { cause: about.cause }),
+    ...(about.origin === undefined ? {} : { origin: about.origin }),
+  }
 
-/** A frame encoded, with what is told of it and, for a view's result, which view. `size` includes its cause. */
+/** A frame encoded, with what is told of it and, for a view's result, which view. `size` includes its cause and origin. */
 export interface Ready { encoded: Message; size: number; causeSize: number; about: About; readonly view?: number }
 
 /**
- * A frame encoded, and how many bytes that is with its cause. Throws for one that cannot be sent: a `TypeError` for
- * one that cannot be encoded, and a `RangeError` for one larger, with its cause, than a frame may be. Nothing thrown
- * says what the frame holds: what a codec says of a value names its keys.
+ * A frame encoded, and how many bytes that is with its cause and origin. Throws for one that cannot be sent: a
+ * `TypeError` for one that cannot be encoded or has invalid metadata, and a `RangeError` for one larger, with its
+ * metadata, than a frame may be. Nothing thrown says what the frame holds: what a codec says of a value names its keys.
  */
 export function ready(set: Setup, frame: Frame, how: Sending): Ready {
   const valid = asFrame(frame)
   if (!valid) throw new TypeError('Not a frame a link can send')
   if (how.cause !== undefined && typeof how.cause !== 'string') throw new TypeError('What caused a frame must be text')
+  if (how.origin !== undefined && !isOrigin(how.origin)) throw new TypeError('What originated a frame must be an Origin')
   let encoded: Message
   try { encoded = set.codec.encode(valid) } catch { throw new TypeError('A frame could not be put into text') }
   const frameSize = sizeOf(encoded)
   if (how.cause !== undefined && how.cause.length > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
   const causeSize = how.cause === undefined ? 0 : sizeOf(set.codec.encode(how.cause))
   if (causeSize > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
-  const size = frameSize + causeSize
+  const originCopy = how.origin === undefined ? undefined : copyOrigin(how.origin)
+  const originSize = originCopy === undefined ? 0 : sizeOf(set.codec.encode(originCopy))
+  if (originSize > ORIGIN) throw new RangeError('What originated a frame is longer than may be said')
+  const metaSize = causeSize + originSize
+  const size = frameSize + metaSize
   if (size > set.largest) throw new RangeError('A frame is larger than may be sent')
-  return { encoded, size, causeSize, about: aboutOf(valid, how), ...(valid.kind === 'shown' ? { view: valid.id } : {}) }
+  return { encoded, size, causeSize: metaSize, about: aboutOf(valid, originCopy === undefined ? how : { ...how, origin: originCopy }), ...(valid.kind === 'shown' ? { view: valid.id } : {}) }
 }
 
 /** The connection an end is on, with what is said on it this turn. */
@@ -398,7 +449,7 @@ export interface State {
   /** For each view with a result waiting, that result: a later one takes its place. */
   showing: Map<number, Ready>
   /** The parts of a frame arriving in parts, so far, and how many bytes they were as they crossed. */
-  parting?: { readonly first: number; readonly of: number; readonly pieces: Message[]; bytes: number; size?: number; readonly cause?: string; readonly private: boolean }
+  parting?: { readonly first: number; readonly of: number; readonly pieces: Message[]; bytes: number; size?: number; readonly cause?: string; readonly origin?: Origin; readonly private: boolean }
   ending?: Ending
   /** How many connections in a row have gone without having held. */
   failed: number
@@ -482,7 +533,7 @@ export type Effect =
    */
   | { readonly do: 'open' }
   /** Hand a frame over, having told whoever is told of frames crossing. */
-  | { readonly do: 'hand'; readonly frame: Frame; readonly cause?: string; readonly traffic?: Traffic }
+  | { readonly do: 'hand'; readonly frame: Frame; readonly cause?: string; readonly origin?: Origin; readonly traffic?: Traffic }
   /** Tell whoever is told of frames crossing. */
   | { readonly do: 'traffic'; readonly traffic: Traffic }
   /** Report an error thrown by caller-supplied code (such as a codec that cannot re-encode what it decoded). */
@@ -497,8 +548,8 @@ type Unfit =
   | { readonly no: 'lost' }
   | { readonly no: 'too narrow'; readonly most: number; readonly needs: number }
 
-const FRAME_KEYS = new Set(['seq', 'frame', 'cause', 'private'])
-const PART_KEYS = new Set(['seq', 'part', 'of', 'data', 'cause', 'private'])
+const FRAME_KEYS = new Set(['seq', 'frame', 'cause', 'origin', 'private'])
+const PART_KEYS = new Set(['seq', 'part', 'of', 'data', 'cause', 'origin', 'private'])
 const PART_CONT_KEYS = new Set(['seq', 'part', 'of', 'data'])
 const hasOnly = (obj: Record<string, unknown>, allowed: ReadonlySet<string>): boolean => {
   for (const key in obj) if (Object.hasOwn(obj, key) && !allowed.has(key)) return false
@@ -664,6 +715,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     s.sent++
     if (first) {
       if (about.cause !== undefined) fields.push(['cause', codec.encode(about.cause)])
+      if (about.origin !== undefined) fields.push(['origin', codec.encode(about.origin)])
       if (about.private) fields.push(['private', codec.encode(true)])
     }
     const encoded = codec.record([['seq', codec.encode(s.sent)], ...fields])
@@ -892,12 +944,17 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       unknown()
       return false
     }
-    const { seq, cause } = arrived
+    const { seq, cause, origin } = arrived
     if (!isCount(seq) || seq === 0) { unknown(); return false }
     if (cause !== undefined && (typeof cause !== 'string' || cause.length > CAUSE)) { unknown(); return false }
+    if (origin !== undefined && !isOrigin(origin)) { unknown(); return false }
     if (arrived.private !== undefined && arrived.private !== true) { unknown(); return false }
     const causeSize = cause === undefined ? 0 : sizeOf(codec.encode(cause))
     if (causeSize > CAUSE) { unknown(); return false }
+    const originCopy = origin === undefined ? undefined : copyOrigin(origin)
+    const originSize = originCopy === undefined ? 0 : sizeOf(codec.encode(originCopy))
+    if (originSize > ORIGIN) { unknown(); return false }
+    const metaSize = causeSize + originSize
     if ('frame' in arrived) {
       if (!hasOnly(arrived, FRAME_KEYS)) { unknown(); return false }
       const frame = asFrame(arrived.frame)
@@ -908,12 +965,12 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       if (largest !== Number.POSITIVE_INFINITY && arrivingBytes() > largest) {
         let frameBytes: number
         try { frameBytes = sizeOf(codec.encode(frame)) } catch { unknown(); return false }
-        if (frameBytes + causeSize > largest) { unknown(); return false }
+        if (frameBytes + metaSize > largest) { unknown(); return false }
       }
       s.heard = seq
       // This end says it took it with its next batch, and has one leave for that alone if none is to.
       turn(on)
-      handOver(frame, seq, s.tapped ? measure() : undefined, cause, arrived.private === true)
+      handOver(frame, seq, s.tapped ? measure() : undefined, cause, originCopy, arrived.private === true)
       return true
     }
     const { part: at, of, data } = arrived
@@ -921,8 +978,8 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     if (!hasOnly(arrived, at === 0 ? PART_KEYS : PART_CONT_KEYS)) { unknown(); return false }
     if (seq !== s.heard + 1) { end({ why: 'out of order', expected: s.heard + 1, got: seq }); return false }
     // The first part begins a frame, and each after it is the next of that frame's: nothing is taken between them.
-    if (at === 0 ? s.parting !== undefined || of > largest - causeSize : s.parting?.of !== of || s.parting.pieces.length !== at || typeof data !== typeof s.parting.pieces[0]) { unknown(); return false }
-    if (at === 0) s.parting = { first: seq, of, pieces: [], bytes: causeSize, ...(s.tapped ? { size: 0 } : {}), ...(cause === undefined ? {} : { cause }), private: arrived.private === true }
+    if (at === 0 ? s.parting !== undefined || of > largest - metaSize : s.parting?.of !== of || s.parting.pieces.length !== at || typeof data !== typeof s.parting.pieces[0]) { unknown(); return false }
+    if (at === 0) s.parting = { first: seq, of, pieces: [], bytes: metaSize, ...(s.tapped ? { size: 0 } : {}), ...(cause === undefined ? {} : { cause }), ...(originCopy === undefined ? {} : { origin: originCopy }), private: arrived.private === true }
     const whole = s.parting!
     // What a frame's parts add up to is a frame, and no longer than one may be: so what is kept while one arrives is
     // bounded, however many parts it is said to be in. A part holds something, so they are no more than that many.
@@ -943,15 +1000,16 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     let frame: Frame | undefined
     try { frame = asFrame(codec.decode(joined(whole.pieces))) } catch { /* not a frame */ }
     if (!frame) { unknown(); return false }
-    handOver(frame, whole.first, s.tapped ? whole.size : undefined, whole.cause, whole.private)
+    handOver(frame, whole.first, s.tapped ? whole.size : undefined, whole.cause, whole.origin, whole.private)
     return true
   }
-  /** Hands over a whole frame that arrived, numbered `first`, with what caused it. */
-  const handOver = (frame: Frame, first: number, size: number | undefined, cause: string | undefined, private_: boolean): void => {
+  /** Hands over a whole frame that arrived, numbered `first`, with what caused and originated it. */
+  const handOver = (frame: Frame, first: number, size: number | undefined, cause: string | undefined, origin: Origin | undefined, private_: boolean): void => {
     out.push({
       do: 'hand', frame,
       ...(cause === undefined ? {} : { cause }),
-      ...(s.tapped && size !== undefined ? { traffic: seen('in', first, size, aboutOf(frame, { ...(cause === undefined ? {} : { cause }), private: private_ })) } : {}),
+      ...(origin === undefined ? {} : { origin }),
+      ...(s.tapped && size !== undefined ? { traffic: seen('in', first, size, aboutOf(frame, { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), private: private_ })) } : {}),
     })
   }
 

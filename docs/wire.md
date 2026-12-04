@@ -24,6 +24,7 @@ whoever reads the wire takes them one after another as if they were one. Each th
 | `{"seq":N,"frame":F}` | **A frame**, numbered: `seq` is one more than the last number this end sent, from 1. `F` is one of the nine frames below. |
 | `{"seq":N,"part":I,"of":K,"data":D}` | **A part** of a frame too long for one: the frame's encoded text cut into `K` pieces (2 or more), sent in turn, each with a number of its own. `D` is piece `I`, from 0, and is never empty; as it crosses, quoted and escaped in JSON, it is no longer than a part may be and, but for the last, within a character or two of that, so pieces are not all one length. Nothing else is numbered between the parts of one frame. |
 | `"cause":C` on a frame or a first part | What caused it: a short text the kernel makes, passed on and never read, 1024 bytes at most as it crosses. |
+| `"origin":O` on a frame or a first part | Structured, payload-free sender and correlation metadata (`{"from":S,"step"?:N,"opId"?:N,"ref"?:R}`), passed on independently of `cause`, 1024 bytes at most as it crosses. |
 | `"private":true` on a frame or a first part | A tap at either end is told only that it crossed, its number and its size. |
 | `{"taken":N}` | The last number this end took. What the other end kept for it up to there it may let go. |
 | `{"there":N}` | Whether the other end is there: asked on a connection quiet for half its window while this end is owed something. |
@@ -57,13 +58,13 @@ chose; each end numbers its own asks and its own views from 1, and uses each onc
 - A hello naming another `link` ends the link `version`. A hello does not fit, and the session is `lost`, when it
   names another session than the one this link talks to, resumes a session that is not this end's, says it took
   something without having met anybody, or says a `taken` past what was sent or before what it said last. One
-  whose `most` is less than 1144 bytes, which is the least any link is carried on, is `too narrow`; so is one
+  whose `most` is less than 2178 bytes, which is the least any link is carried on, is `too narrow`; so is one
   on a connection that takes less, by its `most` or by what carries it, than something this end numbered and
   still keeps past the `taken` that hello names, with the batch's two, since that is sent again as it was.
-- What an end numbers it cuts to fit: a frame crosses whole where it, what caused it, 102 bytes around them and
+- What an end numbers it cuts to fit: a frame crosses whole where it, what caused and originated it, 112 bytes around them and
   the batch's two are no more than the transport and the other end take, and no more than a part may be; and in
-  parts where they are, each as long as fits. The 102 is the most there is around a thing numbered: a first
-  part with a cause, said to be private, and each of its three numbers sixteen digits.
+  parts where they are, each as long as fits. The 112 is the most there is around a thing numbered: a first
+  part with a cause and an origin, said to be private, and each of its three numbers sixteen digits.
 - The two ends are not alike. The end that opened a connection dials: it says its hello first on it, and ends
   for what it meets there. The other listens: it says nothing on a connection, its own hello included, until a
   hello that fits has arrived there. Then it closes the connection it was on, if it was on one, and says its
@@ -107,7 +108,7 @@ Sessions are random; here they are named in the order they appear.
 ```text
 A → B  [{"link":1,"session":"session-1","taken":0,"most":4096}]
 B → A  [{"link":1,"session":"session-2","taken":0}]
-A → B  [{"seq":1,"frame":{"kind":"tell","to":"threads","event":{"clicked":"new"}},"cause":"click"}]
+A → B  [{"seq":1,"frame":{"kind":"tell","to":"threads","event":{"clicked":"new"}},"cause":"click","origin":{"from":"win-1","step":1,"ref":"panel"}}]
 A → B  [{"seq":2,"frame":{"kind":"ask","id":1,"to":"threads","name":"CREATE","args":{"topic":"one"}}}]
 A → B  [{"seq":3,"frame":{"kind":"follow","id":1,"feature":"threads","view":"list","args":null},"private":true}]
 B → A  [{"taken":3}]

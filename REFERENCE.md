@@ -279,8 +279,8 @@ json: Codec
 ### `LEAST`
 
 The shortest message a link is carried on at all: one that holds the shortest part there is, the longest cause
-there may be beside it, what is put around them, and the batch's own two. On anything that takes this, and on
-an end that says it does, a link cuts what it sends to fit.
+and origin there may be beside it, what is put around them, and the batch's own two. On anything that takes this,
+and on an end that says it does, a link cuts what it sends to fit.
 
 ```ts
 LEAST: number
@@ -306,11 +306,11 @@ interface Link {
    */
   prepare(frame: Frame, how?: Sending): Prepared
   /**
-   * Called with each frame the other end sent, in the order it sent them, once each, with what caused it. One that
-   * throws stops nothing: the others are called, the frames after it are taken, and what it threw goes to `thrown`.
-   * Returns what stops calling it.
+   * Called with each frame the other end sent, in the order it sent them, once each, with what caused and originated
+   * it. One that throws stops nothing: the others are called, the frames after it are taken, and what it threw goes
+   * to `thrown`. Returns what stops calling it.
    */
-  onFrame(heard: (frame: Frame, cause?: string) => void): () => void
+  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin) => void): () => void
   /** Called with each frame as it is numbered to go out and as it is taken in, as a tap sees it. Returns what stops calling it. */
   onTraffic(seen: (traffic: Traffic) => void): () => void
   /** Called once, when the link has closed, with why. One that throws does not keep the others from being called. Returns what stops calling it. */
@@ -441,6 +441,23 @@ interface Options {
 }
 ```
 
+### `Origin`
+
+Structured, payload-free sender and correlation metadata carried alongside a numbered frame, independent of `cause`:
+- `from`: opaque sender identity (system id or host-assigned sender token; non-empty string).
+- `step`: sender step number that emitted this frame (non-negative safe integer), when emitted by a state kernel.
+- `opId`: sender's local operation id (non-negative safe integer), for correlating asks, progress, answers, and follows.
+- `ref`: optional sender state ref for native host attribution.
+
+```ts
+interface Origin {
+  readonly from: string
+  readonly step?: number
+  readonly opId?: number
+  readonly ref?: string
+}
+```
+
 ### `Outcome`
 
 How an ask ended. A system's own outcomes pass through as they are; these are the ones a link makes.
@@ -513,11 +530,11 @@ interface Reopen { readonly clock: Clock; readonly first?: number; readonly most
 
 ### `Sending`
 
-How a frame is sent: what caused it, a short text the kernel makes and a link never reads, 1024 bytes at most as
-it crosses; and whether it is private.
+How a frame is sent: what caused it (`cause`, a short text up to 1024 encoded bytes), structured sender/correlation
+metadata (`origin`, up to 1024 encoded bytes), and whether it is private.
 
 ```ts
-interface Sending { readonly cause?: string; readonly private?: boolean }
+interface Sending { readonly cause?: string; readonly origin?: Origin; readonly private?: boolean }
 ```
 
 ### `Sent`
@@ -613,9 +630,10 @@ type Traffic =
     readonly kind: Frame['kind']
     readonly id?: number
     readonly name?: string
-    /** How many bytes it is as it crosses, numbered, with its cause: for a frame in parts, all of its parts. */
+    /** How many bytes it is as it crosses, numbered, with its cause and origin: for a frame in parts, all of its parts. */
     readonly size: number
     readonly cause?: string
+    readonly origin?: Origin
   }
   | { readonly direction: 'out' | 'in'; readonly seq: number; readonly private: true; readonly size: number }
 ```
