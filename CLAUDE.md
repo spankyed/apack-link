@@ -27,7 +27,7 @@ know before changing it.
 - `scripts/` is what CI and a release run: the reference, the package smoke, and the check that no workflow
   publishes to npm.
 - `docs/design.md` is why a link exists and what holds; `docs/plan.md` is what is to be built, a step at a time,
-  and `docs/deferred/` what is left out of it and why.
+  `docs/planned/` what is planned next, and `docs/deferred/` what is left out of it and why.
 
 ## Rules
 
