@@ -292,15 +292,21 @@ describe('wire origin metadata', () => {
     const set = setup({ role: 'dials', connections: 'one', session: 'a' })
     const frame = { kind: 'tell', to: 'x', event: 'hi' } as const
     expect(() => ready(set, frame, { origin: { from: '' } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', ref: '' } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', ref: 123 as never } })).toThrow(TypeError)
     expect(() => ready(set, frame, { origin: { from: 's1', step: -1 } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', step: Number.MAX_SAFE_INTEGER + 1 } })).toThrow(TypeError)
     expect(() => ready(set, frame, { origin: { from: 's1', opId: 1.5 } })).toThrow(TypeError)
+    expect(() => ready(set, frame, { origin: { from: 's1', opId: Number.MAX_SAFE_INTEGER + 1 } })).toThrow(TypeError)
     expect(() => ready(set, frame, { origin: { from: 's1', extra: true } as never })).toThrow(TypeError)
     // Exact 256-byte boundary passes (`{"from":"` + 245 chars + `"}` = 256 bytes); 257+ throws RangeError.
     expect(() => ready(set, frame, { origin: { from: 'x'.repeat(245) } })).not.toThrow()
     expect(() => ready(set, frame, { origin: { from: 'x'.repeat(246) } })).toThrow(RangeError)
     expect(() => ready(set, frame, { origin: { from: 'x'.repeat(1020) } })).toThrow(RangeError)
+    // Multi-byte UTF-8: 85 `€` chars pass `.length <= 256` (85) but encode to 255 + 11 = 266 UTF-8 bytes > 256.
+    expect(() => ready(set, frame, { origin: { from: '€'.repeat(85) } })).toThrow(RangeError)
 
-    // Pre-encode length guard rejects huge strings before calling codec.encode on origin.
+    // Pre-encode length guard rejects huge strings before calling codec.encode on origin, and valid origins are encoded once.
     let originEncodeCalls = 0
     const trackedCodec = {
       ...json,
@@ -312,6 +318,23 @@ describe('wire origin metadata', () => {
     const trackedSet = setup({ role: 'dials', connections: 'one', session: 'a', codec: trackedCodec })
     expect(() => ready(trackedSet, frame, { origin: { from: 'x'.repeat(300) } })).toThrow(RangeError)
     expect(originEncodeCalls).toBe(0)
+    const trackedStep = core(trackedSet)
+    const trackedState = start()
+    trackedStep(trackedState, { is: 'carry', on: 1 })
+    const encodedOnce = ready(trackedSet, frame, { origin: { from: 'win-1', step: 1 } })
+    trackedStep(trackedState, { is: 'send', one: encodedOnce, backlog: 0 })
+    expect(originEncodeCalls).toBe(1)
+
+    // Each origin own-property is read at most once (no getter TOCTOU between validation and copy).
+    let fromReads = 0
+    let refReads = 0
+    const hostileOrigin = {
+      get from() { return ++fromReads === 1 ? 'win-1' : 'x'.repeat(500) },
+      get ref() { return ++refReads === 1 ? 'panel' : '' },
+    }
+    const fromHostile = ready(set, frame, { origin: hostileOrigin })
+    expect([fromReads, refReads]).toEqual([1, 1])
+    expect(fromHostile.about.origin).toEqual({ from: 'win-1', ref: 'panel' })
 
     // A custom codec throwing while encoding cause or origin throws a sanitized TypeError (never leaking codec details).
     const metaThrowCodec = {
@@ -342,7 +365,13 @@ describe('wire origin metadata', () => {
   it('rejects malformed or oversized inbound origin, broken codec encode, and continuation-part origin as not a frame', () => {
     const bad = [
       JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: '' } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', ref: '' } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', ref: 123 } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', step: Number.MAX_SAFE_INTEGER + 1 } }]),
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', opId: Number.MAX_SAFE_INTEGER + 1 } }]),
       JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', extra: 1 } }]),
+      '[{"seq":1,"frame":{"kind":"tell","to":"x","event":1},"origin":{"from":"s1","__proto__":{"polluted":true}}}]',
+      JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: '€'.repeat(85) } }]),
       JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 'x'.repeat(246) } }]),
       JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 'x'.repeat(1020) } }]),
     ]

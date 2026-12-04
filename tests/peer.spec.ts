@@ -1,6 +1,6 @@
 // Peer hold bounds, stall recovery, caughtUp ordering and error isolation, and join invariants.
 import { describe, expect, it } from 'vitest'
-import { dial, join, listen, memoryPair, type Ending, type HoldStall, type Outcome } from '../src/index.ts'
+import { dial, join, listen, memoryPair, type Ending, type HoldStall, type Outcome, type Traffic } from '../src/index.ts'
 import { asking, desk, watching } from '../src/testing/index.ts'
 
 const turn = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve) })
@@ -335,8 +335,10 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     const [left, right] = memoryPair()
     const a = dial(left, { part: 64 })
     const b = listen(right, { part: 64 })
-    const traffic: unknown[] = []
-    a.onTraffic((t) => { traffic.push(t) })
+    const trafficA: Traffic[] = []
+    const trafficB: Traffic[] = []
+    a.onTraffic((t) => { trafficA.push(t) })
+    b.onTraffic((t) => { trafficB.push(t) })
 
     const gotTell: unknown[] = []
     const gotAsk: unknown[] = []
@@ -421,8 +423,34 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     expect(overHow).toEqual([{ cause: 'c-over', origin: { from: 'be-1', step: 13, opId: 4, ref: 'svc' } }])
     expect(progHow).toEqual([{ cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } }])
     expect(endHow).toEqual([{ origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } }])
-    expect(traffic.some((t) => (t as { origin?: { from?: string } }).origin?.from === 'win-1')).toBe(true)
-    expect(traffic.some((t) => (t as { origin?: { from?: string } }).origin?.from === 'be-1')).toBe(true)
+    // Exact non-private Traffic assertions on both ends (including chunked BIG tell and size accounting for origin).
+    // With `part: 64`, follow #2 (`missing`) splits across seqs 2-3, so tell #1 is seq 4 and chunked BIG tell starts at seq 5.
+    const expectedOutA: Traffic[] = [
+      { direction: 'out', seq: 1, kind: 'follow', id: 1, name: 'v', size: expect.any(Number), origin: { from: 'win-1', step: 1, opId: 1, ref: 'panel' } },
+      { direction: 'out', seq: 2, kind: 'follow', id: 2, name: 'missing', size: expect.any(Number), origin: { from: 'win-1', step: 5, opId: 5, ref: 'panel' } },
+      { direction: 'out', seq: 4, kind: 'tell', name: 'svc', size: expect.any(Number), cause: 'traceparent', origin: { from: 'win-1', step: 2, ref: 'panel' } },
+      { direction: 'out', seq: 5, kind: 'tell', name: 'svc', size: expect.any(Number), origin: { from: 'win-1', step: 3, ref: 'panel' } },
+      { direction: 'out', seq: expect.any(Number), kind: 'ask', id: 1, name: 'DO', size: expect.any(Number), cause: 'ask-cause', origin: { from: 'win-1', step: 4, opId: 9, ref: 'panel' } },
+    ]
+    const expectedInA: Traffic[] = [
+      { direction: 'in', seq: 1, kind: 'shown', id: 1, size: expect.any(Number), origin: { from: 'be-1', step: 12, opId: 3, ref: 'svc' } },
+      { direction: 'in', seq: 2, kind: 'over', id: 2, size: expect.any(Number), cause: 'c-over', origin: { from: 'be-1', step: 13, opId: 4, ref: 'svc' } },
+      { direction: 'in', seq: 4, kind: 'progress', id: 1, size: expect.any(Number), cause: 'c-prog', origin: { from: 'be-1', step: 10, opId: 2, ref: 'svc' } },
+      { direction: 'in', seq: 5, kind: 'answer', id: 1, size: expect.any(Number), origin: { from: 'be-1', step: 11, opId: 2, ref: 'svc' } },
+    ]
+    expect(trafficA.filter((t) => t.direction === 'out')).toEqual(expectedOutA)
+    expect(trafficB.filter((t) => t.direction === 'in')).toEqual(expectedOutA.map((t) => ({ ...t, direction: 'in' })))
+    expect(trafficA.filter((t) => t.direction === 'in')).toEqual(expectedInA)
+    expect(trafficB.filter((t) => t.direction === 'out')).toEqual(expectedInA.map((t) => ({ ...t, direction: 'out' })))
+    // The chunked BIG tell (seq 5) spanned multiple parts, so the subsequent ask took seq > 6.
+    const askOut = trafficA.find((t) => t.direction === 'out' && !('private' in t) && t.kind === 'ask')!
+    expect(askOut.seq).toBeGreaterThan(6)
+    // Traffic.size includes encoded origin bytes.
+    const plainTell = trafficA.find((t) => t.direction === 'out' && t.seq === 4)!
+    toBackend.tell('svc', { type: 'PING' }, { cause: 'traceparent' })
+    await turn()
+    const withoutOrigin = trafficA.filter((t) => t.direction === 'out').at(-1)!
+    expect(plainTell.size).toBeGreaterThan(withoutOrigin.size)
     view.stop()
   })
 })

@@ -448,7 +448,7 @@ up to 256 encoded bytes:
 - `from`: opaque sender identity (system id or host-assigned sender token; non-empty string).
 - `step`: sender step number that emitted this frame (non-negative safe integer), when emitted by a state kernel.
 - `opId`: sender's local operation id (non-negative safe integer), for correlating asks, progress, answers, and follows.
-- `ref`: optional sender state ref for native host attribution.
+- `ref`: optional sender state ref for native host attribution (non-empty string).
 
 `origin` is peer-supplied and unauthenticated: hosts must not rely on `origin.from` for authorization, and forwarding
 an inbound `how` object carries the remote `origin` through unless replaced or omitted.
@@ -552,6 +552,8 @@ interface Sent {
   readonly frame: Frame
   /** What caused it: a short text the kernel makes, passed on and never read. */
   readonly cause?: string
+  /** Structured, payload-free sender and correlation metadata, passed on independently of `cause`, 256 bytes at most. */
+  readonly origin?: Origin
   /** A tap at either end is told only that it crossed, and its size. */
   readonly private?: true
 }

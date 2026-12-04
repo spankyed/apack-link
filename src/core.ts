@@ -54,8 +54,10 @@
 // anything it asks for happens. A frame handed over is always the last thing a step asks for, so that whatever a
 // listener does in answer comes before anything more of the same message is taken.
 import { head, joined, json, lengthOf, sizeOf, slice, type Codec } from './codec.js'
-import { asFrame, type Frame } from './frames.js'
+import { asFrame, type Frame, type Origin } from './frames.js'
 import type { Message } from './transport.js'
+
+export type { Origin } from './frames.js'
 
 /** Which link this is. Both ends ship together, so there is one, and an end that says another is refused. */
 export const LINK = 1
@@ -87,24 +89,6 @@ export type Ending =
 
 /** How much: a count of frames, and how many bytes they are encoded, text as UTF-8. */
 export interface Size { readonly frames: number; readonly size: number }
-
-/**
- * Structured, payload-free sender and correlation metadata carried alongside a numbered frame, independent of `cause`,
- * up to 256 encoded bytes:
- * - `from`: opaque sender identity (system id or host-assigned sender token; non-empty string).
- * - `step`: sender step number that emitted this frame (non-negative safe integer), when emitted by a state kernel.
- * - `opId`: sender's local operation id (non-negative safe integer), for correlating asks, progress, answers, and follows.
- * - `ref`: optional sender state ref for native host attribution.
- *
- * `origin` is peer-supplied and unauthenticated: hosts must not rely on `origin.from` for authorization, and forwarding
- * an inbound `how` object carries the remote `origin` through unless replaced or omitted.
- */
-export interface Origin {
-  readonly from: string
-  readonly step?: number
-  readonly opId?: number
-  readonly ref?: string
-}
 
 /**
  * How a frame is sent: what caused it (`cause`, a short text up to 1024 encoded bytes), structured sender/correlation
@@ -334,22 +318,27 @@ export function narrowest(state: State, after = 0): number {
 }
 
 const ORIGIN_KEYS = new Set(['from', 'step', 'opId', 'ref'])
+const own = (obj: Record<string, unknown>, key: string): unknown => (Object.hasOwn(obj, key) ? obj[key] : undefined)
+/** Validates and copies a payload-free `Origin` metadata object in a single own-property read per field. */
+const readOrigin = (value: unknown): Origin | undefined => {
+  if (!isObject(value) || !hasOnly(value, ORIGIN_KEYS)) return undefined
+  const from = own(value, 'from')
+  if (typeof from !== 'string' || from.length === 0) return undefined
+  const step = own(value, 'step')
+  if (step !== undefined && !isCount(step)) return undefined
+  const opId = own(value, 'opId')
+  if (opId !== undefined && !isCount(opId)) return undefined
+  const ref = own(value, 'ref')
+  if (ref !== undefined && (typeof ref !== 'string' || ref.length === 0)) return undefined
+  return {
+    from,
+    ...(step === undefined ? {} : { step: step === 0 ? 0 : step }),
+    ...(opId === undefined ? {} : { opId: opId === 0 ? 0 : opId }),
+    ...(ref === undefined ? {} : { ref }),
+  }
+}
 /** Whether a value is a valid payload-free `Origin` metadata object. */
-export const isOrigin = (value: unknown): value is Origin =>
-  isObject(value)
-  && hasOnly(value, ORIGIN_KEYS)
-  && typeof value.from === 'string'
-  && value.from.length > 0
-  && (value.step === undefined || isCount(value.step))
-  && (value.opId === undefined || isCount(value.opId))
-  && (value.ref === undefined || typeof value.ref === 'string')
-
-const copyOrigin = (origin: Origin): Origin => ({
-  from: origin.from,
-  ...(origin.step === undefined ? {} : { step: origin.step === 0 ? 0 : origin.step }),
-  ...(origin.opId === undefined ? {} : { opId: origin.opId === 0 ? 0 : origin.opId }),
-  ...(origin.ref === undefined ? {} : { ref: origin.ref }),
-})
+export const isOrigin = (value: unknown): value is Origin => readOrigin(value) !== undefined
 
 /** What a tap may be told of a frame. */
 interface About {
@@ -365,7 +354,7 @@ const aboutOf = (frame: Frame, how: Sending): About => ({
   ...('id' in frame ? { id: frame.id } : {}),
   ...(frame.kind === 'tell' ? { name: frame.to } : frame.kind === 'ask' ? { name: frame.name } : frame.kind === 'follow' ? { name: frame.view } : {}),
   ...(how.cause === undefined ? {} : { cause: how.cause }),
-  ...(how.origin === undefined ? {} : { origin: copyOrigin(how.origin) }),
+  ...(how.origin === undefined ? {} : { origin: how.origin }),
   private: how.private === true,
 })
 /** A frame crossing, as a tap is told of it: of a private one, nothing but that it crossed. */
@@ -383,7 +372,15 @@ const seen = (direction: 'out' | 'in', seq: number, size: number, about: About):
   }
 
 /** A frame encoded, with what is told of it and, for a view's result, which view. `size` includes its cause and origin. */
-export interface Ready { encoded: Message; size: number; metaSize: number; about: About; readonly view?: number }
+export interface Ready {
+  encoded: Message
+  size: number
+  metaSize: number
+  about: About
+  encodedCause?: Message
+  encodedOrigin?: Message
+  readonly view?: number
+}
 
 /**
  * A frame encoded, and how many bytes that is with its cause and origin. Throws for one that cannot be sent: a
@@ -394,23 +391,40 @@ export function ready(set: Setup, frame: Frame, how: Sending): Ready {
   const valid = asFrame(frame)
   if (!valid) throw new TypeError('Not a frame a link can send')
   if (how.cause !== undefined && typeof how.cause !== 'string') throw new TypeError('What caused a frame must be text')
-  if (how.origin !== undefined && !isOrigin(how.origin)) throw new TypeError('What originated a frame must be an Origin')
+  let origin: Origin | undefined
+  if (how.origin !== undefined) {
+    origin = readOrigin(how.origin)
+    if (!origin) throw new TypeError('What originated a frame must be an Origin')
+  }
   let encoded: Message
   try { encoded = set.codec.encode(valid) } catch { throw new TypeError('A frame could not be put into text') }
   const frameSize = sizeOf(encoded)
-  if (how.cause !== undefined && how.cause.length > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
-  let causeSize: number
-  try { causeSize = how.cause === undefined ? 0 : sizeOf(set.codec.encode(how.cause)) } catch { throw new TypeError('A frame could not be put into text') }
+  let encodedCause: Message | undefined
+  if (how.cause !== undefined) {
+    if (how.cause.length > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
+    try { encodedCause = set.codec.encode(how.cause) } catch { throw new TypeError('A frame could not be put into text') }
+  }
+  const causeSize = encodedCause === undefined ? 0 : sizeOf(encodedCause)
   if (causeSize > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
-  if (how.origin !== undefined && how.origin.from.length + (how.origin.ref?.length ?? 0) > ORIGIN) throw new RangeError('What originated a frame is longer than may be said')
-  const originCopy = how.origin === undefined ? undefined : copyOrigin(how.origin)
-  let originSize: number
-  try { originSize = originCopy === undefined ? 0 : sizeOf(set.codec.encode(originCopy)) } catch { throw new TypeError('A frame could not be put into text') }
+  let encodedOrigin: Message | undefined
+  if (origin !== undefined) {
+    if (origin.from.length + (origin.ref?.length ?? 0) > ORIGIN) throw new RangeError('What originated a frame is longer than may be said')
+    try { encodedOrigin = set.codec.encode(origin) } catch { throw new TypeError('A frame could not be put into text') }
+  }
+  const originSize = encodedOrigin === undefined ? 0 : sizeOf(encodedOrigin)
   if (originSize > ORIGIN) throw new RangeError('What originated a frame is longer than may be said')
   const metaSize = causeSize + originSize
   const size = frameSize + metaSize
   if (size > set.largest) throw new RangeError('A frame is larger than may be sent')
-  return { encoded, size, metaSize, about: aboutOf(valid, originCopy === undefined ? how : { ...how, origin: originCopy }), ...(valid.kind === 'shown' ? { view: valid.id } : {}) }
+  return {
+    encoded,
+    size,
+    metaSize,
+    about: aboutOf(valid, origin === undefined ? how : { ...how, origin }),
+    ...(encodedCause === undefined ? {} : { encodedCause }),
+    ...(encodedOrigin === undefined ? {} : { encodedOrigin }),
+    ...(valid.kind === 'shown' ? { view: valid.id } : {}),
+  }
 }
 
 /** The connection an end is on, with what is said on it this turn. */
@@ -717,12 +731,12 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
    */
   const roomy = (allowProbe = false): boolean =>
     !!s.now?.live && keptLen() < mark.frames && s.keptSize < mark.size && (backlog < mark.size || (allowProbe && keptLen() === 0))
-  /** Numbers one unit and puts it in this turn's batch. Joining what is encoded cannot fail, nor can encoding a number or a text. */
-  const unit = (fields: Array<readonly [string, Message]>, about: About, first: boolean): number => {
+  /** Numbers one unit and puts it in this turn's batch. Joining what is encoded cannot fail, nor can encoding a number or a boolean. */
+  const unit = (fields: Array<readonly [string, Message]>, about: About, encodedCause: Message | undefined, encodedOrigin: Message | undefined, first: boolean): number => {
     s.sent++
     if (first) {
-      if (about.cause !== undefined) fields.push(['cause', codec.encode(about.cause)])
-      if (about.origin !== undefined) fields.push(['origin', codec.encode(about.origin)])
+      if (encodedCause !== undefined) fields.push(['cause', encodedCause])
+      if (encodedOrigin !== undefined) fields.push(['origin', encodedOrigin])
       if (about.private) fields.push(['private', codec.encode(true)])
     }
     const encoded = codec.record([['seq', codec.encode(s.sent)], ...fields])
@@ -786,16 +800,17 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
    * room is what the transport and the other end take, less what is put around a thing numbered and the batch's
    * two; what caused and originated the frame crosses beside it, or beside its first part, and has its share of that.
    */
-  const number = (encoded: Message, size: number, metaSize: number, about: About): void => {
+  const number = (one: Ready): void => {
+    const { encoded, size, metaSize, about, encodedCause, encodedOrigin } = one
     const first = s.sent + 1
     const on = s.now!
     const room = Math.min(on.most ?? Infinity, on.takes) - AROUND - 2
     const frameSize = size - metaSize
     let crossing = 0
-    if (frameSize <= Math.min(part, room - metaSize)) crossing = unit([['frame', encoded]], about, true)
+    if (frameSize <= Math.min(part, room - metaSize)) crossing = unit([['frame', encoded]], about, encodedCause, encodedOrigin, true)
     else {
       const pieces = partsOf(encoded, Math.min(part, room - metaSize), Math.min(part, room))
-      pieces.forEach((data, at) => { crossing += unit([['part', codec.encode(at)], ['of', codec.encode(pieces.length)], ['data', data]], about, at === 0) })
+      pieces.forEach((data, at) => { crossing += unit([['part', codec.encode(at)], ['of', codec.encode(pieces.length)], ['data', data]], about, encodedCause, encodedOrigin, at === 0) })
     }
     if (s.tapped) out.push({ do: 'traffic', traffic: seen('out', first, crossing, about) })
     watch(false)
@@ -837,7 +852,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       s.waiting[s.waitingHead++] = undefined as never
       s.waitingSize -= one.size
       if (one.view !== undefined && s.showing.get(one.view) === one) s.showing.delete(one.view)
-      number(one.encoded, one.size, one.metaSize, one.about)
+      number(one)
     }
     if (s.waitingHead === s.waiting.length) {
       s.waiting = []
@@ -954,11 +969,14 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     const { seq, cause, origin } = arrived
     if (!isCount(seq) || seq === 0) { unknown(); return false }
     if (cause !== undefined && (typeof cause !== 'string' || cause.length > CAUSE)) { unknown(); return false }
-    if (origin !== undefined && (!isOrigin(origin) || origin.from.length + (origin.ref?.length ?? 0) > ORIGIN)) { unknown(); return false }
+    let originCopy: Origin | undefined
+    if (origin !== undefined) {
+      originCopy = readOrigin(origin)
+      if (!originCopy || originCopy.from.length + (originCopy.ref?.length ?? 0) > ORIGIN) { unknown(); return false }
+    }
     if (arrived.private !== undefined && arrived.private !== true) { unknown(); return false }
     let causeSize: number
     let originSize: number
-    const originCopy = origin === undefined ? undefined : copyOrigin(origin)
     try {
       causeSize = cause === undefined ? 0 : sizeOf(codec.encode(cause))
       originSize = originCopy === undefined ? 0 : sizeOf(codec.encode(originCopy))
@@ -1019,7 +1037,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       do: 'hand', frame,
       ...(cause === undefined ? {} : { cause }),
       ...(origin === undefined ? {} : { origin }),
-      ...(s.tapped && size !== undefined ? { traffic: seen('in', first, size, aboutOf(frame, { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), private: private_ })) } : {}),
+      ...(s.tapped && size !== undefined ? { traffic: seen('in', first, size, aboutOf(frame, { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin: { ...origin } }), private: private_ })) } : {}),
     })
   }
 
@@ -1086,8 +1104,8 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
   const send = (one: Ready): void => {
     if (s.ending) return
     if (waitingLen() && roomy(false)) pump(false)
-    const { encoded, size, metaSize, about, view } = one
-    if (!waitingLen() && roomy(false)) { number(encoded, size, metaSize, about); return }
+    const { encoded, size, metaSize, about, encodedCause, encodedOrigin, view } = one
+    if (!waitingLen() && roomy(false)) { number(one); return }
     // A view's result waiting to be numbered is overtaken by a later one, which takes its place in the order.
     const overtaken = view === undefined ? undefined : s.showing.get(view)
     if (overtaken) {
@@ -1096,6 +1114,10 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       overtaken.size = size
       overtaken.metaSize = metaSize
       overtaken.about = about
+      if (encodedCause === undefined) delete overtaken.encodedCause
+      else overtaken.encodedCause = encodedCause
+      if (encodedOrigin === undefined) delete overtaken.encodedOrigin
+      else overtaken.encodedOrigin = encodedOrigin
     } else {
       s.waiting.push(one)
       s.waitingSize += size

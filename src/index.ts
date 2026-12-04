@@ -1,6 +1,6 @@
 export { json, type Codec } from './codec.js'
-export { asFrame, bytesOf, type Failure, type Frame, type Id, type Sent } from './frames.js'
-export { accept, type Accepting, dial, LEAST, LINK, listen, timers, type Bye, type Clock, type Ending, type Link, type Listener, type Options, type Origin, type Prepared, type Reopen, type Sending, type Size, type Traffic } from './link.js'
+export { asFrame, bytesOf, type Failure, type Frame, type Id, type Origin, type Sent } from './frames.js'
+export { accept, type Accepting, dial, LEAST, LINK, listen, timers, type Bye, type Clock, type Ending, type Link, type Listener, type Options, type Prepared, type Reopen, type Sending, type Size, type Traffic } from './link.js'
 export { join, type Following, type HoldStall, type JoinOptions, type Outcome, type Port } from './peer.js'
 export { port, type MessagePortLike } from './port.js'
 export { socket, type SocketOptions, type WebSocketLike } from './socket.js'

@@ -101,7 +101,7 @@ function fuzzWire(rng, count) {
       case 11: return { lost: pick(rng, [true, false, 1]) }
       case 12: return JSON.parse('{"__proto__":{"polluted":true},"seq":1,"frame":{"kind":"tell","to":"x","event":1}}')
       case 13: return { link: pick(rng, [0, 1, 2, -1, 1.5]), session: pick(rng, ['', 's', 42]), taken: pick(rng, [0, 5, -1]) }
-      case 14: return { seq, frame: { kind: 'tell', to: 'x', event: 1 }, origin: pick(rng, [{ from: '' }, { from: 's1', extra: 1 }, { from: 's1', step: -1 }, { from: 'o'.repeat(randInt(rng, 1, 320)) }, null, 'bad']) }
+      case 14: return { seq, frame: { kind: 'tell', to: 'x', event: 1 }, origin: pick(rng, [{ from: '' }, { from: 's1', ref: '' }, { from: 's1', extra: 1 }, { from: 's1', step: -1 }, { from: 'o'.repeat(randInt(rng, 1, 320)) }, null, 'bad']) }
       case 15: return { seq, part: 1, of: 2, data: 'tail', origin: { from: 's1', step: 1 } }
       case 16: return { seq, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1', step: randInt(rng, 0, 50), opId: randInt(rng, 0, 50), ref: 'r' } }
       default: return pick(rng, [null, 42, 'str', [], {}])
@@ -341,7 +341,7 @@ async function fuzzChunker(rng, count) {
     for (let k = 0; k < n; k++) {
       const payload = randomUnicode(rng, randInt(rng, 0, 2000))
       const cause = rng() < 0.5 ? randomUnicode(rng, randInt(rng, 0, 80)) : undefined
-      const origin = rng() < 0.5 ? { from: `s-${randInt(rng, 1, 99)}`, ...(rng() < 0.5 ? { step: randInt(rng, 0, 1000) } : {}), ...(rng() < 0.5 ? { opId: randInt(rng, 0, 1000) } : {}), ...(rng() < 0.5 ? { ref: randomUnicode(rng, randInt(rng, 0, 20)) } : {}) } : undefined
+      const origin = rng() < 0.5 ? { from: `s-${randInt(rng, 1, 99)}`, ...(rng() < 0.5 ? { step: randInt(rng, 0, 1000) } : {}), ...(rng() < 0.5 ? { opId: randInt(rng, 0, 1000) } : {}), ...(rng() < 0.5 ? { ref: randomUnicode(rng, randInt(rng, 1, 20)) } : {}) } : undefined
       const frame = { kind: 'tell', to: 'ch', event: payload }
       const how = cause === undefined && origin === undefined ? undefined : { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }) }
       a.send(frame, how)

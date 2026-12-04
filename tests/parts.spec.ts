@@ -183,7 +183,7 @@ describe('a part as it crosses', () => {
       ['plain text', 'x'.repeat(1900)],
     ] as const) {
       it(`is no longer than what carries the link takes, whatever the frame holds, in ${name}: ${what}`, async () => {
-        // A frame may be 2048 bytes, a part nearly as long, and what carries the link takes no more than it must.
+        // A frame may be 2048 bytes, `part` exceeds `most`, and what carries the link takes no more than LEAST.
         const most = LEAST
         const options = { bound: { frame: 2048 }, part: 1500, ...(codec ? { codec } : {}) }
         const { transport, right, writes } = narrow(most)

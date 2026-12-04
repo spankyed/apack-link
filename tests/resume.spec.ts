@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { accept, join, dial, listen, memoryPair, type Clock, type Ending, type Frame, type Link, type Message, type Outcome, type Transport } from '../src/index.ts'
+import { accept, join, dial, listen, memoryPair, type Clock, type Ending, type Frame, type Link, type Message, type Origin, type Outcome, type Transport } from '../src/index.ts'
 import { only } from './support/only.ts'
 import { everyOrder, type Schedule } from '@apackdev/orderings'
 import { asking, desk, droppingMemoryEnds, laneClock, resume, underModel, type Model, type Desk } from '../src/testing/index.ts'
@@ -524,5 +524,85 @@ describe('a link handed connections', () => {
     fresh.send(JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 'fresh' } }]))
     await turn()
     expect(heard).toEqual([{ kind: 'tell', to: 'x', event: 'fresh' }])
+  })
+
+  it('preserves origin across disconnect and reconnect for both resent whole frames and mid-chunked frames', async () => {
+    const turns: Clock = { after: (_, run) => { let off = false; setImmediate(() => { if (!off) run() }); return () => { off = true } } }
+    const until = async (done: () => boolean): Promise<void> => { while (!done()) await turn() }
+    const backend = listen(undefined, { part: 64 })
+    const heard: Array<{ frame: Frame; cause?: string; origin?: Origin }> = []
+    const backendEnded: Ending[] = []
+    backend.onFrame((frame, cause, origin) => {
+      heard.push({ frame, ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }) })
+    })
+    backend.onEnd((ending) => { backendEnded.push(ending) })
+
+    let connIndex = 0
+    let dropAfterPart0 = false
+    let droppedMidChunk = false
+    let dropWhole = false
+    let currentLeft: Transport | undefined
+    const window = dial(() => {
+      const [left, right] = memoryPair()
+      currentLeft = left
+      const idx = ++connIndex
+      const gatedRight: Transport = {
+        ...right,
+        onData: (cb) => {
+          right.onData((message) => {
+            const batch = JSON.parse(message as string) as Array<Record<string, unknown>>
+            if (idx === 1 && dropWhole && batch.some((e) => 'frame' in e)) {
+              // Drop before backend takes the whole frame so it must be resent on connection 2.
+              dropWhole = false
+              right.close()
+              return
+            }
+            if (idx === 2 && dropAfterPart0) {
+              if (droppedMidChunk) return
+              const part0 = batch.find((e) => e.part === 0)
+              if (part0) {
+                // Deliver only part 0 so backend records s.parting.origin, then sever before continuation parts.
+                droppedMidChunk = true
+                cb(JSON.stringify([part0]))
+                right.close()
+                return
+              }
+            }
+            cb(message)
+          })
+        },
+      }
+      backend.carry(gatedRight)
+      return left
+    }, { part: 64, reopen: { clock: turns } })
+    const windowEnded: Ending[] = []
+    window.onEnd((ending) => { windowEnded.push(ending) })
+
+    // Establish connection 1, then send a whole frame dropped in flight (resent on connection 2).
+    window.send({ kind: 'tell', to: 'x', event: 'init' }, { origin: { from: 'win-1', step: 0, ref: 'boot' } })
+    await until(() => heard.length === 1)
+    dropWhole = true
+    window.send({ kind: 'tell', to: 'x', event: 'whole-resent' }, { cause: 'c-whole', origin: { from: 'win-1', step: 1, ref: 'panel' } })
+    await until(() => heard.length === 2)
+    expect(connIndex).toBe(2)
+
+    // On connection 2, send a multi-part frame that severs right after part 0 (resumes parts 1..N on connection 3).
+    dropAfterPart0 = true
+    window.send(
+      { kind: 'tell', to: 'x', event: 'chunked-' + 'p'.repeat(200) },
+      { cause: 'c-chunked', origin: { from: 'win-1', step: 2, opId: 7, ref: 'panel' } },
+    )
+    await until(() => heard.length === 3)
+    expect(droppedMidChunk).toBe(true)
+    expect(connIndex).toBe(3)
+    expect([windowEnded, backendEnded]).toEqual([[], []])
+    expect(heard).toEqual([
+      { frame: { kind: 'tell', to: 'x', event: 'init' }, origin: { from: 'win-1', step: 0, ref: 'boot' } },
+      { frame: { kind: 'tell', to: 'x', event: 'whole-resent' }, cause: 'c-whole', origin: { from: 'win-1', step: 1, ref: 'panel' } },
+      { frame: { kind: 'tell', to: 'x', event: 'chunked-' + 'p'.repeat(200) }, cause: 'c-chunked', origin: { from: 'win-1', step: 2, opId: 7, ref: 'panel' } },
+    ])
+    void currentLeft
+    window.close('ended')
+    await turn()
   })
 })

@@ -501,4 +501,84 @@ describe('a port carries cause and private both ways through join', () => {
     expect(explored.complete).toBe(true)
     expect(seenCauses).toEqual(['ask:tj-ask', 'ans:tj-ans'])
   })
+
+  it('refuses invalid or oversized origin through Port without breaking the link, and preserves origin through trackedJoin', async () => {
+    const tooLong = { from: 'x'.repeat(246) }
+    const badShape = { from: '' }
+    const emptyRef = { from: 'win-1', ref: '' }
+    const [left, right] = memoryPair()
+    const a = dial(left)
+    const b = listen(right)
+    const backend = desk({
+      ask: (asked) => {
+        if (asked.name === 'BAD_PROG') {
+          asked.heard('p1', { origin: tooLong })
+          asked.ended({ ok: true, value: 'after-bad-prog' }, { origin: { from: 'be-1', step: 1 } })
+        } else if (asked.name === 'BAD_ANS') {
+          asked.ended({ ok: true, value: 1 }, { origin: tooLong })
+        } else {
+          asked.ended({ ok: true, value: 'ok' }, { origin: { from: 'be-1', step: 2, ref: 'svc' } })
+        }
+      },
+      follow: (viewed) => {
+        if (viewed.view === 'bad_shown') viewed.shown(1, { origin: tooLong })
+        else if (viewed.view === 'bad_over') viewed.over({ kind: 'gone', message: 'x' }, { origin: tooLong })
+      },
+    })
+    join(b, backend.port)
+    const toBackend: Port = join(a, desk().port)
+
+    expect(() => toBackend.tell('svc', 1, { origin: tooLong })).toThrow(RangeError)
+    expect(() => toBackend.tell('svc', 1, { origin: badShape })).toThrow(TypeError)
+    expect(() => toBackend.tell('svc', 1, { origin: emptyRef })).toThrow(TypeError)
+
+    const badAsk = asking(toBackend, 'svc', 'OK', null, { origin: tooLong })
+    const badShapeAsk = asking(toBackend, 'svc', 'OK', null, { origin: badShape })
+    const badFollow = watching(toBackend, 'f', 'v', null, { origin: tooLong })
+    const badProg = asking(toBackend, 'svc', 'BAD_PROG', null)
+    const badAns = asking(toBackend, 'svc', 'BAD_ANS', null)
+    const badShown = watching(toBackend, 'f', 'bad_shown', null)
+    const badOver = watching(toBackend, 'f', 'bad_over', null)
+    const goodAsk = asking(toBackend, 'svc', 'OK', null, { origin: { from: 'win-1', step: 3, ref: 'panel' } })
+    await turn()
+
+    expect(badAsk.ended).toEqual([{ ok: false, failure: { kind: 'failed', message: 'A value could not be sent' } }])
+    expect(badShapeAsk.ended).toEqual([{ ok: false, failure: { kind: 'failed', message: 'A value could not be sent' } }])
+    expect(badFollow.over).toEqual([{ kind: 'failed', message: 'A value could not be sent' }])
+    expect(badProg.ended).toEqual([{ ok: false, failure: { kind: 'failed', message: 'A value could not be sent' } }])
+    expect(badAns.ended).toEqual([{ ok: false, failure: { kind: 'failed', message: 'A value could not be sent' } }])
+    expect(badShown.over).toEqual([{ kind: 'failed', message: 'A value could not be sent' }])
+    expect(badOver.over).toEqual([{ kind: 'failed', message: 'A value could not be sent' }])
+    expect(goodAsk.ended).toEqual([{ ok: true, value: 'ok' }])
+
+    // Verify trackedJoin preserves `origin` end-to-end under wakeup-tree DPOR.
+    const seenOrigins: unknown[] = []
+    const explored = await explore((schedule) => {
+      const resW = schedule.resource('w')
+      const resB = schedule.resource('b')
+      const [l, r] = scheduledPair(schedule, ['w', 'b'], { tracked: true, resources: [resW, resB] })
+      const bDesk = desk({
+        ask: (asked) => {
+          if (asked.origin) seenOrigins.push({ dir: 'ask', origin: asked.origin })
+          asked.ended({ ok: true, value: 1 }, { origin: { from: 'be-1', step: 9, opId: 1, ref: 'svc' } })
+        },
+      })
+      const p = trackedJoin(dial(l), desk().port, schedule, resW)
+      trackedJoin(listen(r), bDesk.port, schedule, resB)
+      p.ask(
+        's',
+        'Q',
+        null,
+        () => {},
+        (_o, how) => { if (how?.origin) seenOrigins.push({ dir: 'ans', origin: how.origin }) },
+        { origin: { from: 'win-1', step: 4, opId: 1, ref: 'panel' } },
+      )
+      return () => {}
+    })
+    expect(explored.complete).toBe(true)
+    expect(seenOrigins).toEqual([
+      { dir: 'ask', origin: { from: 'win-1', step: 4, opId: 1, ref: 'panel' } },
+      { dir: 'ans', origin: { from: 'be-1', step: 9, opId: 1, ref: 'svc' } },
+    ])
+  })
 })
