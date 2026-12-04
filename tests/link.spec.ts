@@ -705,6 +705,21 @@ describe('what carries a link taking no message longer than it says', () => {
     expect(thrown).toEqual([])
   })
 
+  it('ends too narrow rather than retrying when an opened transport reports NaN most', () => {
+    const waits: number[] = []
+    const thrown: unknown[] = []
+    const endings: Ending[] = []
+    let opens = 0
+    const opening = limited(Number.NaN)
+    const link = dial(() => { opens++; return opening.narrow }, { bound, reopen: { clock: { after: (ms) => { waits.push(ms); return () => {} } } }, thrown: (error) => { thrown.push(error) } })
+    link.onEnd((ending) => { endings.push(ending) })
+    expect(opens).toBe(1)
+    expect(opening.noted.closed).toBe(1)
+    expect(endings).toEqual([{ why: 'too narrow', most: Number.NaN, needs: LEAST }])
+    expect(waits).toEqual([])
+    expect(thrown).toEqual([])
+  })
+
   it('ends the link too narrow, having closed it, where a link opens it for itself: a later one', () => {
     const waits: Array<{ ms: number; run(): void }> = []
     const thrown: unknown[] = []

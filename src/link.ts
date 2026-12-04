@@ -304,7 +304,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
           report(error)
           return
         }
-        if (most !== undefined && most < LEAST) {
+        if (most !== undefined && !(most >= LEAST)) {
           try { opened.close() } catch { /* it is not this link's to report */ }
           tell({ is: 'narrow', most })
           return
