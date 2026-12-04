@@ -2,7 +2,7 @@
 // go, nothing else is, and past the bound with nothing left to let go the link ends by name.
 import { MessageChannel } from 'node:worker_threads'
 import { describe, expect, it } from 'vitest'
-import { dial, memoryPair, port, type Ending, type Frame, type Message, type Origin, type Transport } from '../src/index.ts'
+import { dial, listen, memoryPair, port, type Ending, type Frame, type Message, type Origin, type Transport } from '../src/index.ts'
 
 const turn = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve) })
 const until = async (done: () => boolean): Promise<void> => { while (!done()) await turn() }
@@ -158,7 +158,7 @@ describe('past the bound', () => {
     // Released under a small `part` limit, overtaken shown carries the replacement origin (or clears it) and stays unsplit.
     const { left: left2, right: right2, release } = held()
     const a2 = dial(left2, { part: 100, bound: { kept: { frames: 1, size: 1 << 20 } } })
-    const b2 = dial(right2)
+    const b2 = listen(right2)
     const heard: Array<{ frame: Frame; cause?: string; origin?: Origin }> = []
     const b2Ended: Ending[] = []
     b2.onFrame((frame, cause, origin) => {

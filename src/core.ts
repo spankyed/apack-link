@@ -319,7 +319,7 @@ export function narrowest(state: State, after = 0): number {
 
 const ORIGIN_KEYS = new Set(['from', 'step', 'opId', 'ref'])
 const own = (obj: Record<string, unknown>, key: string): unknown => (Object.hasOwn(obj, key) ? obj[key] : undefined)
-/** Validates and copies a payload-free `Origin` metadata object in a single own-property read per field. */
+/** Validates and copies a payload-free `Origin` metadata object in a single own-property read per field, frozen against listener/tap mutation. */
 const readOrigin = (value: unknown): Origin | undefined => {
   if (!isObject(value) || !hasOnly(value, ORIGIN_KEYS)) return undefined
   const from = own(value, 'from')
@@ -330,15 +330,13 @@ const readOrigin = (value: unknown): Origin | undefined => {
   if (opId !== undefined && !isCount(opId)) return undefined
   const ref = own(value, 'ref')
   if (ref !== undefined && (typeof ref !== 'string' || ref.length === 0)) return undefined
-  return {
+  return Object.freeze({
     from,
     ...(step === undefined ? {} : { step: step === 0 ? 0 : step }),
     ...(opId === undefined ? {} : { opId: opId === 0 ? 0 : opId }),
     ...(ref === undefined ? {} : { ref }),
-  }
+  })
 }
-/** Whether a value is a valid payload-free `Origin` metadata object. */
-export const isOrigin = (value: unknown): value is Origin => readOrigin(value) !== undefined
 
 /** What a tap may be told of a frame. */
 interface About {
@@ -390,19 +388,23 @@ export interface Ready {
 export function ready(set: Setup, frame: Frame, how: Sending): Ready {
   const valid = asFrame(frame)
   if (!valid) throw new TypeError('Not a frame a link can send')
-  if (how.cause !== undefined && typeof how.cause !== 'string') throw new TypeError('What caused a frame must be text')
+  if (!isObject(how)) throw new TypeError('How a frame is sent must be an object')
+  const cause = own(how as Record<string, unknown>, 'cause')
+  if (cause !== undefined && typeof cause !== 'string') throw new TypeError('What caused a frame must be text')
+  const rawOrigin = own(how as Record<string, unknown>, 'origin')
   let origin: Origin | undefined
-  if (how.origin !== undefined) {
-    origin = readOrigin(how.origin)
+  if (rawOrigin !== undefined) {
+    origin = readOrigin(rawOrigin)
     if (!origin) throw new TypeError('What originated a frame must be an Origin')
   }
+  const isPrivate = own(how as Record<string, unknown>, 'private') === true
   let encoded: Message
   try { encoded = set.codec.encode(valid) } catch { throw new TypeError('A frame could not be put into text') }
   const frameSize = sizeOf(encoded)
   let encodedCause: Message | undefined
-  if (how.cause !== undefined) {
-    if (how.cause.length > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
-    try { encodedCause = set.codec.encode(how.cause) } catch { throw new TypeError('A frame could not be put into text') }
+  if (cause !== undefined) {
+    if (cause.length > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
+    try { encodedCause = set.codec.encode(cause) } catch { throw new TypeError('A frame could not be put into text') }
   }
   const causeSize = encodedCause === undefined ? 0 : sizeOf(encodedCause)
   if (causeSize > CAUSE) throw new RangeError('What caused a frame is longer than may be said')
@@ -416,11 +418,16 @@ export function ready(set: Setup, frame: Frame, how: Sending): Ready {
   const metaSize = causeSize + originSize
   const size = frameSize + metaSize
   if (size > set.largest) throw new RangeError('A frame is larger than may be sent')
+  const meta: Sending = {
+    ...(cause === undefined ? {} : { cause }),
+    ...(origin === undefined ? {} : { origin }),
+    ...(isPrivate ? { private: true } : {}),
+  }
   return {
     encoded,
     size,
     metaSize,
-    about: aboutOf(valid, origin === undefined ? how : { ...how, origin }),
+    about: aboutOf(valid, meta),
     ...(encodedCause === undefined ? {} : { encodedCause }),
     ...(encodedOrigin === undefined ? {} : { encodedOrigin }),
     ...(valid.kind === 'shown' ? { view: valid.id } : {}),
@@ -966,8 +973,17 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       unknown()
       return false
     }
-    const { seq, cause, origin } = arrived
+    const { seq } = arrived
     if (!isCount(seq) || seq === 0) { unknown(); return false }
+    const isFrame = 'frame' in arrived
+    if (isFrame) {
+      if (!hasOnly(arrived, FRAME_KEYS)) { unknown(); return false }
+    } else {
+      const { part: at, of, data } = arrived
+      if (!isCount(at) || !isCount(of) || of < 2 || at >= of || (typeof data !== 'string' && !(data instanceof Uint8Array))) { unknown(); return false }
+      if (!hasOnly(arrived, at === 0 ? PART_KEYS : PART_CONT_KEYS)) { unknown(); return false }
+    }
+    const { cause, origin } = arrived
     if (cause !== undefined && (typeof cause !== 'string' || cause.length > CAUSE)) { unknown(); return false }
     let originCopy: Origin | undefined
     if (origin !== undefined) {
@@ -983,8 +999,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     } catch { unknown(); return false }
     if (causeSize > CAUSE || originSize > ORIGIN) { unknown(); return false }
     const metaSize = causeSize + originSize
-    if ('frame' in arrived) {
-      if (!hasOnly(arrived, FRAME_KEYS)) { unknown(); return false }
+    if (isFrame) {
       const frame = asFrame(arrived.frame)
       if (!frame) { unknown(); return false }
       if (seq !== s.heard + 1) { end({ why: 'out of order', expected: s.heard + 1, got: seq }); return false }
@@ -1001,9 +1016,9 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       handOver(frame, seq, s.tapped ? measure() : undefined, cause, originCopy, arrived.private === true)
       return true
     }
-    const { part: at, of, data } = arrived
-    if (!isCount(at) || !isCount(of) || of < 2 || at >= of || (typeof data !== 'string' && !(data instanceof Uint8Array))) { unknown(); return false }
-    if (!hasOnly(arrived, at === 0 ? PART_KEYS : PART_CONT_KEYS)) { unknown(); return false }
+    const at = arrived.part as number
+    const of = arrived.of as number
+    const data = arrived.data as string | Uint8Array
     if (seq !== s.heard + 1) { end({ why: 'out of order', expected: s.heard + 1, got: seq }); return false }
     // The first part begins a frame, and each after it is the next of that frame's: nothing is taken between them.
     if (at === 0 ? s.parting !== undefined || of > largest - metaSize : s.parting?.of !== of || s.parting.pieces.length !== at || typeof data !== typeof s.parting.pieces[0]) { unknown(); return false }
@@ -1037,7 +1052,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       do: 'hand', frame,
       ...(cause === undefined ? {} : { cause }),
       ...(origin === undefined ? {} : { origin }),
-      ...(s.tapped && size !== undefined ? { traffic: seen('in', first, size, aboutOf(frame, { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin: { ...origin } }), private: private_ })) } : {}),
+      ...(s.tapped && size !== undefined ? { traffic: seen('in', first, size, aboutOf(frame, { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), private: private_ })) } : {}),
     })
   }
 

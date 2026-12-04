@@ -581,4 +581,36 @@ describe('a port carries cause and private both ways through join', () => {
       { dir: 'ans', origin: { from: 'be-1', step: 9, opId: 1, ref: 'svc' } },
     ])
   })
+
+  it('freezes delivered origin so one listener or tap cannot mutate what another sees', async () => {
+    const [left, right] = memoryPair()
+    const reported: unknown[] = []
+    const a = dial(left, { thrown: (e) => { reported.push(e) } })
+    const b = listen(right, { thrown: (e) => { reported.push(e) } })
+
+    const outTap2: Traffic[] = []
+    a.onTraffic((t) => { if (!('private' in t) && t.origin) (t.origin as { from: string }).from = 'spoofed-out' })
+    a.onTraffic((t) => { outTap2.push(t) })
+
+    const inTap2: Traffic[] = []
+    b.onTraffic((t) => { if (!('private' in t) && t.origin) (t.origin as { from: string }).from = 'spoofed-in' })
+    b.onTraffic((t) => { inTap2.push(t) })
+
+    const heard2: unknown[] = []
+    b.onFrame((_f, _c, origin) => {
+      expect(Object.isFrozen(origin)).toBe(true)
+      ;(origin as { from: string }).from = 'spoofed-listener'
+    })
+    b.onFrame((_f, _c, origin) => { heard2.push(origin) })
+
+    a.send({ kind: 'tell', to: 'x', event: 1 }, { origin: { from: 'win-1', step: 2, ref: 'panel' } })
+    await turn()
+
+    expect(outTap2).toEqual([expect.objectContaining({ origin: { from: 'win-1', step: 2, ref: 'panel' } })])
+    expect(inTap2).toEqual([expect.objectContaining({ origin: { from: 'win-1', step: 2, ref: 'panel' } })])
+    expect(heard2).toEqual([{ from: 'win-1', step: 2, ref: 'panel' }])
+    // Strict-mode mutation attempt in listener #1 threw a TypeError routed to `thrown` without breaking listener #2.
+    expect(reported).toHaveLength(1)
+    expect(reported[0]).toBeInstanceOf(TypeError)
+  })
 })

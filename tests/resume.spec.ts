@@ -541,10 +541,8 @@ describe('a link handed connections', () => {
     let dropAfterPart0 = false
     let droppedMidChunk = false
     let dropWhole = false
-    let currentLeft: Transport | undefined
     const window = dial(() => {
       const [left, right] = memoryPair()
-      currentLeft = left
       const idx = ++connIndex
       const gatedRight: Transport = {
         ...right,
@@ -601,7 +599,6 @@ describe('a link handed connections', () => {
       { frame: { kind: 'tell', to: 'x', event: 'whole-resent' }, cause: 'c-whole', origin: { from: 'win-1', step: 1, ref: 'panel' } },
       { frame: { kind: 'tell', to: 'x', event: 'chunked-' + 'p'.repeat(200) }, cause: 'c-chunked', origin: { from: 'win-1', step: 2, opId: 7, ref: 'panel' } },
     ])
-    void currentLeft
     window.close('ended')
     await turn()
   })

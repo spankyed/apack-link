@@ -325,16 +325,29 @@ describe('wire origin metadata', () => {
     trackedStep(trackedState, { is: 'send', one: encodedOnce, backlog: 0 })
     expect(originEncodeCalls).toBe(1)
 
-    // Each origin own-property is read at most once (no getter TOCTOU between validation and copy).
+    // Each `how` and `origin` own-property is read at most once (no getter TOCTOU between validation, encode, and tap).
+    expect(() => ready(set, frame, null as never)).toThrow(TypeError)
+    let causeReads = 0
+    let originSlotReads = 0
+    let privateReads = 0
     let fromReads = 0
     let refReads = 0
     const hostileOrigin = {
       get from() { return ++fromReads === 1 ? 'win-1' : 'x'.repeat(500) },
       get ref() { return ++refReads === 1 ? 'panel' : '' },
     }
-    const fromHostile = ready(set, frame, { origin: hostileOrigin })
-    expect([fromReads, refReads]).toEqual([1, 1])
+    const hostileHow = {
+      get cause() { return ++causeReads === 1 ? 'ok-cause' : 'x'.repeat(2000) },
+      get origin() { return ++originSlotReads === 1 ? hostileOrigin : undefined },
+      get private() { return ++privateReads === 1 },
+    }
+    const fromHostile = ready(set, frame, hostileHow)
+    expect([causeReads, originSlotReads, privateReads, fromReads, refReads]).toEqual([1, 1, 1, 1, 1])
+    expect(fromHostile.about.cause).toBe('ok-cause')
+    expect(fromHostile.encodedCause).toBe(JSON.stringify('ok-cause'))
     expect(fromHostile.about.origin).toEqual({ from: 'win-1', ref: 'panel' })
+    expect(Object.isFrozen(fromHostile.about.origin)).toBe(true)
+    expect(fromHostile.about.private).toBe(true)
 
     // A custom codec throwing while encoding cause or origin throws a sanitized TypeError (never leaking codec details).
     const metaThrowCodec = {
@@ -402,14 +415,24 @@ describe('wire origin metadata', () => {
     const throwEffects = throwStep(throwState, { is: 'data', on: 1, message: JSON.stringify([{ seq: 1, frame: { kind: 'tell', to: 'x', event: 1 }, origin: { from: 's1' } }]), backlog: 0 })
     expect(throwEffects.some((e) => e.do === 'ended' && e.ending.why === 'not a frame')).toBe(true)
 
-    // Continuation parts must not carry origin.
-    const set = setup({ role: 'dials', connections: 'one', session: 'a' })
+    // Continuation parts carrying origin/cause are rejected before calling codec.encode on metadata.
+    let contMetaEncodes = 0
+    const contCodec = {
+      ...json,
+      encode: (value: unknown) => {
+        if (value === 'bad-cont' || (typeof value === 'object' && value !== null && 'from' in value)) contMetaEncodes++
+        return json.encode(value)
+      },
+    }
+    const set = setup({ role: 'dials', connections: 'one', session: 'a', codec: contCodec })
     const step = core(set)
     const state = start()
     step(state, { is: 'carry', on: 1 })
     step(state, { is: 'data', on: 1, message: greet, backlog: 0 })
     step(state, { is: 'data', on: 1, message: JSON.stringify([{ seq: 1, part: 0, of: 2, data: '{"kind":"tell",', origin: { from: 's1', step: 1 } }]), backlog: 0 })
-    const effects = step(state, { is: 'data', on: 1, message: JSON.stringify([{ seq: 2, part: 1, of: 2, data: '"to":"x","event":1}', origin: { from: 's1', step: 1 } }]), backlog: 0 })
+    contMetaEncodes = 0
+    const effects = step(state, { is: 'data', on: 1, message: JSON.stringify([{ seq: 2, part: 1, of: 2, data: '"to":"x","event":1}', cause: 'bad-cont', origin: { from: 's1', step: 1 } }]), backlog: 0 })
     expect(effects.some((e) => e.do === 'ended' && e.ending.why === 'not a frame')).toBe(true)
+    expect(contMetaEncodes).toBe(0)
   })
 })
