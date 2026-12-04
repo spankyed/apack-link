@@ -326,6 +326,13 @@ interface Link {
    * is gone for good.
    */
   close(bye?: Bye): void
+  /**
+   * Resolves once every frame accepted by `send` before this call has been acknowledged by the other end, or when
+   * the link ends (`onEnd`), whichever comes first. Resolves immediately on an already-closed link or when nothing
+   * is kept or waiting. Waits on no clock: race it with your own clock or `AbortSignal` before calling `close`.
+   * Frames still held in `join()` waiting for a local view's `caughtUp` have not been passed to `send` yet.
+   */
+  drain(): Promise<void>
   /** How many numbers this end keeps because the other has not said it took them: a frame, or a part of one. */
   kept(): number
   /** How many frames wait to be numbered, because the other end is behind or there is no connection. */

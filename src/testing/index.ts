@@ -93,6 +93,7 @@ export function trackedLink<L extends Link>(link: L, schedule: Schedule, resourc
       return () => { schedule.write(resource); stop() }
     },
     close: (bye) => { schedule.write(resource); link.close(bye) },
+    drain: () => { schedule.write(resource); return link.drain() },
     kept: () => { schedule.read(resource); return link.kept() },
     waiting: () => { schedule.read(resource); return link.waiting() },
     awaiting: () => {

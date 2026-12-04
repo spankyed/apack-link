@@ -52,6 +52,13 @@ export interface Link {
    * is gone for good.
    */
   close(bye?: Bye): void
+  /**
+   * Resolves once every frame accepted by `send` before this call has been acknowledged by the other end, or when
+   * the link ends (`onEnd`), whichever comes first. Resolves immediately on an already-closed link or when nothing
+   * is kept or waiting. Waits on no clock: race it with your own clock or `AbortSignal` before calling `close`.
+   * Frames still held in `join()` waiting for a local view's `caughtUp` have not been passed to `send` yet.
+   */
+  drain(): Promise<void>
   /** How many numbers this end keeps because the other has not said it took them: a frame, or a part of one. */
   kept(): number
   /** How many frames wait to be numbered, because the other end is behind or there is no connection. */
@@ -236,6 +243,9 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
   let connections = 0
   /** What calls off each thing on a clock, by its number. */
   const calledOff = new Map<number, () => void>()
+  /** Pending `drain()` resolvers, by their barrier id. */
+  const drains = new Map<number, () => void>()
+  let drainIds = 0
   /** Tells each tap. A tap that throws is not this link's to report, and does not stop it. */
   const tap = (traffic: Traffic): void => {
     for (const entry of [...taps]) if (entry.active) try { entry.fn(traffic) } catch { /* the tap's */ }
@@ -327,6 +337,13 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
         return
       case 'ended':
         for (const entry of [...ends]) if (entry.active) try { entry.fn(effect.ending) } catch (error) { report(error) }
+        return
+      case 'drained': {
+        const resolve = drains.get(effect.id)
+        drains.delete(effect.id)
+        resolve?.()
+        return
+      }
     }
   }
 
@@ -391,6 +408,11 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       return register(ends, ended)
     },
     close: (bye) => { tell({ is: 'close', ...(bye ? { bye } : {}) }) },
+    drain: () => new Promise<void>((resolve) => {
+      const id = ++drainIds
+      drains.set(id, resolve)
+      tell({ is: 'drain', id })
+    }),
     carry,
     kept: () => state.kept.length - state.keptHead,
     awaiting: () => {
