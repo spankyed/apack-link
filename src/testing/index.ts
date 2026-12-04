@@ -140,7 +140,7 @@ export function trackedJoin(link: Link, mine: Port, schedule: Schedule, resource
       if (!following.caughtUp) return following
       const caughtUp = following.caughtUp.bind(following)
       return {
-        stop: () => { following.stop() },
+        stop: (stopHow) => { following.stop(stopHow) },
         caughtUp: (then, soon) => { caughtUp(() => { schedule.write(resource); then() }, soon) },
       }
     },
@@ -152,12 +152,12 @@ export function trackedJoin(link: Link, mine: Port, schedule: Schedule, resource
     ask: (to, name, args, heard, ended, how) => {
       schedule.write(resource)
       const leave = remote.ask(to, name, args, heard, ended, how)
-      return () => { schedule.write(resource); leave() }
+      return (cancelHow) => { schedule.write(resource); leave(cancelHow) }
     },
     follow: (feature, view, args, shown, over, how) => {
       schedule.write(resource)
       const following = remote.follow(feature, view, args, shown, over, how)
-      return { stop: () => { schedule.write(resource); following.stop() } }
+      return { stop: (stopHow) => { schedule.write(resource); following.stop(stopHow) } }
     },
   }
 }

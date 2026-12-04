@@ -411,7 +411,7 @@ describe('a port carries cause and private both ways through join', () => {
 
     expect(backend.told).toEqual([
       { to: 'svc', event: { type: 'PING' }, cause: 'tell-cause' },
-      { to: 'vault', event: { type: 'UNLOCK' }, cause: 'secret-tell' },
+      { to: 'vault', event: { type: 'UNLOCK' }, cause: 'secret-tell', private: true },
     ])
     expect(backend.asks.map((x) => ({ name: x.name, cause: x.cause }))).toEqual([
       { name: 'HOLD', cause: 'ask-cause' },

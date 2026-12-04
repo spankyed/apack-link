@@ -11,6 +11,10 @@ export interface DuplexLike {
   write(chunk: Uint8Array): unknown
   /** How much of what was written is not yet handed on. */
   readonly writableLength?: number
+  /** Whether the readable side has already ended before `stream()` attached listeners. */
+  readonly readableEnded?: boolean
+  /** Whether the duplex has already been destroyed before `stream()` attached listeners. */
+  readonly destroyed?: boolean
   end(): unknown
   /** Lets go of the stream at once, where it can: for one that handed over something that is not a message. */
   destroy?(): unknown
@@ -26,6 +30,13 @@ export interface StreamOptions {
    * says it (`most`), and a link carried on it sends nothing longer, so both ends are to be given the same.
    */
   readonly most?: number
+  /**
+   * Pre-read bytes already taken from `duplex` before `stream()` attached (for example, trailing link frame bytes
+   * read alongside a pre-link auth handshake). Copied defensively and fed through the framing parser as soon as the
+   * first `onData` listener attaches, strictly ahead of any subsequent `duplex` `data` events — even if `duplex` has
+   * already ended or closed after delivering those bytes.
+   */
+  readonly initialBytes?: Uint8Array
 }
 
 /** Before each message: one byte for what it is, then its length in four, most significant first. */
@@ -38,6 +49,9 @@ const LONGEST = 0xffff_ffff
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
+const isBytes = (value: unknown): value is Uint8Array =>
+  value instanceof Uint8Array || (ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object Uint8Array]')
+
 /**
  * A transport over a stream of bytes. What arrives in pieces is put together, and what arrives together is taken
  * apart. A stream that hands over something that is not a message, or one longer than `most`, closes, and the
@@ -47,10 +61,16 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
   if (options.most !== undefined && (!Number.isSafeInteger(options.most) || options.most < 1 || options.most > LONGEST)) {
     throw new RangeError(`stream most is a whole number of bytes between 1 and ${LONGEST}`)
   }
+  if (options.initialBytes !== undefined && !isBytes(options.initialBytes)) {
+    throw new TypeError('stream initialBytes is a Uint8Array')
+  }
   const most = options.most ?? MOST
   const hears: Array<(message: Message) => void> = []
   const closes = once()
   let closing = false
+  let started = false
+  let flushing = false
+  let endQueued = false
   type Piece = { readonly bytes: Uint8Array; next?: Piece }
   /** What has arrived and is not yet a whole message, as a linked queue of pieces; how much of the first is used; how much is left. */
   let first: Piece | undefined
@@ -59,7 +79,18 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
   let pending = 0
   /** The message being waited for, once its head is here: what it is and how long. */
   let head: { readonly kind: number; readonly length: number } | undefined
-  closes.add(() => { first = last = undefined; head = undefined; used = 0; pending = 0; hears.length = 0 })
+  closes.add(() => { first = last = undefined; head = undefined; used = 0; pending = 0; endQueued = false; hears.length = 0 })
+
+  const enqueue = (chunk: Uint8Array): void => {
+    const piece: Piece = { bytes: chunk }
+    if (last) last = last.next = piece
+    else first = last = piece
+    pending += chunk.length
+  }
+  if (options.initialBytes && options.initialBytes.byteLength > 0) {
+    // Copy defensively into this realm so caller mutation of the buffer cannot corrupt framing.
+    enqueue(new Uint8Array(new Uint8Array(options.initialBytes.buffer, options.initialBytes.byteOffset, options.initialBytes.byteLength)))
+  }
 
   const advance = (): void => {
     first = first!.next
@@ -125,18 +156,24 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
       }
     }
   }
+  const onEnded = (): void => {
+    if (closes.fired || closing) return
+    if (!started && pending > 0) endQueued = true
+    else closes.fire()
+  }
   duplex.on('data', (chunk) => {
     if (closes.fired || closing || !chunk.length) return
-    const piece: Piece = { bytes: chunk }
-    if (last) last = last.next = piece
-    else first = last = piece
-    pending += chunk.length
-    take()
+    enqueue(chunk)
+    if (started) take()
   })
-  duplex.on('end', () => closes.fire())
-  duplex.on('close', () => closes.fire())
+  duplex.on('end', onEnded)
+  duplex.on('close', onEnded)
   // An error is followed by a close; it says nothing a close does not.
   duplex.on('error', () => {})
+  if (duplex.readableEnded || duplex.destroyed) {
+    if (pending > 0) endQueued = true
+    else queueMicrotask(() => { if (!closes.fired && !closing) closes.fire() })
+  }
   return {
     send: (message) => {
       if (closes.fired || closing) return
@@ -153,7 +190,28 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
       out.set(body, HEAD)
       duplex.write(out)
     },
-    onData: (heard) => { if (!closes.fired && !closing) hears.push(heard) },
+    onData: (heard) => {
+      if (closes.fired || closing) return
+      hears.push(heard)
+      if (started || flushing) return
+      if (pending > 0) {
+        flushing = true
+        // Deliver pre-read bytes on a microtask so callers like `const link = dial(stream(duplex, { initialBytes }))`
+        // can attach `onFrame` / `join()` in the same turn before initial frames (and any queued close) fire.
+        queueMicrotask(() => {
+          flushing = false
+          if (closes.fired || closing) return
+          started = true
+          if (pending > 0) take()
+          if (endQueued && !closes.fired && !closing) {
+            endQueued = false
+            closes.fire()
+          }
+        })
+      } else {
+        started = true
+      }
+    },
     onClose: closes.add,
     most,
     waiting: () => duplex.writableLength ?? 0,

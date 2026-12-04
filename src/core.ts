@@ -561,7 +561,7 @@ export type Effect =
    */
   | { readonly do: 'open' }
   /** Hand a frame over, having told whoever is told of frames crossing. */
-  | { readonly do: 'hand'; readonly frame: Frame; readonly cause?: string; readonly origin?: Origin; readonly traffic?: Traffic }
+  | { readonly do: 'hand'; readonly frame: Frame; readonly cause?: string; readonly origin?: Origin; readonly private?: true; readonly traffic?: Traffic }
   /** Tell whoever is told of frames crossing. */
   | { readonly do: 'traffic'; readonly traffic: Traffic }
   /** Report an error thrown by caller-supplied code (such as a codec that cannot re-encode what it decoded). */
@@ -1052,6 +1052,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       do: 'hand', frame,
       ...(cause === undefined ? {} : { cause }),
       ...(origin === undefined ? {} : { origin }),
+      ...(private_ ? { private: true as const } : {}),
       ...(s.tapped && size !== undefined ? { traffic: seen('in', first, size, aboutOf(frame, { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), private: private_ })) } : {}),
     })
   }

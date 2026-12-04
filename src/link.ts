@@ -33,10 +33,10 @@ export interface Link {
   prepare(frame: Frame, how?: Sending): Prepared
   /**
    * Called with each frame the other end sent, in the order it sent them, once each, with what caused and originated
-   * it. One that throws stops nothing: the others are called, the frames after it are taken, and what it threw goes
-   * to `thrown`. Returns what stops calling it.
+   * it and whether it was marked private. One that throws stops nothing: the others are called, the frames after it
+   * are taken, and what it threw goes to `thrown`. Returns what stops calling it.
    */
-  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin) => void): () => void
+  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin, isPrivate?: boolean) => void): () => void
   /** Called with each frame as it is numbered to go out and as it is taken in, as a tap sees it. Returns what stops calling it. */
   onTraffic(seen: (traffic: Traffic) => void): () => void
   /** Called once, when the link has closed, with why. One that throws does not keep the others from being called. Returns what stops calling it. */
@@ -228,7 +228,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       after?.()
     }
   }
-  const hears: Array<Registered<(frame: Frame, cause?: string, origin?: Origin) => void>> = []
+  const hears: Array<Registered<(frame: Frame, cause?: string, origin?: Origin, isPrivate?: boolean) => void>> = []
   const taps: Array<Registered<(traffic: Traffic) => void>> = []
   const ends: Array<Registered<(ending: Ending) => void>> = []
   /** Each connection the end may still say something of, by the number it was told to the end with. */
@@ -317,7 +317,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       }
       case 'hand':
         if (effect.traffic) tap(effect.traffic)
-        for (const entry of [...hears]) if (entry.active) try { entry.fn(effect.frame, effect.cause, effect.origin) } catch (error) { report(error) }
+        for (const entry of [...hears]) if (entry.active) try { entry.fn(effect.frame, effect.cause, effect.origin, effect.private) } catch (error) { report(error) }
         return
       case 'traffic':
         tap(effect.traffic)

@@ -8,12 +8,12 @@ import { msgpack } from './support/msgpack.ts'
 
 /** An end that does what it is told to, and nothing a link does: it hands over what the spec says, when it says. */
 const puppet = (refuses: (frame: Frame) => boolean = () => false) => {
-  const hears: Array<(frame: Frame, cause?: string, origin?: Origin) => void> = []
+  const hears: Array<(frame: Frame, cause?: string, origin?: Origin, isPrivate?: boolean) => void> = []
   const ends: Array<(ending: Ending) => void> = []
   const closed: Array<Bye | undefined> = []
   const made = {
     closed,
-    hand: (frame: Frame, cause?: string, origin?: Origin) => { for (const hear of hears) hear(frame, cause, origin) },
+    hand: (frame: Frame, cause?: string, origin?: Origin, isPrivate?: boolean) => { for (const hear of hears) hear(frame, cause, origin, isPrivate) },
     end: (ending: Ending) => { for (const ended of ends) ended(ending) },
     link: {
       send: ((frame: Frame | Prepared) => { if (!('prepared' in frame) && refuses(frame)) throw new RangeError('refused') }) as Link['send'],
@@ -198,6 +198,16 @@ describe('what the model lets pass', () => {
     right.hand(tell('negzero'), undefined, { from: 'win-1', step: 0, opId: 0 })
     held.check()
   })
+
+  it('frames marked private, direct and prepared', () => {
+    const { held, right, a } = two()
+    const ready = a.prepare(tell('prep-priv'), { cause: 'c', private: true })
+    a.send(ready)
+    a.send(tell('direct-priv'), { private: true })
+    right.hand(tell('prep-priv'), 'c', undefined, true)
+    right.hand(tell('direct-priv'), undefined, undefined, true)
+    held.check()
+  })
 })
 
 describe('what the model finds', () => {
@@ -222,6 +232,8 @@ describe('what the model finds', () => {
     expect(found(({ right, a }) => { a.send(tell([1, 2])); right.hand(tell({ 0: 1, 1: 2 })) })).toMatch(/not the next one/)
     expect(found(({ right, a }) => { a.send(tell(1), { origin: { from: 'a' } }); right.hand(tell(1), undefined, { from: 'b' }) })).toMatch(/not the next one.*from \{"from":"b"\}/)
     expect(found(({ right, a }) => { a.send(tell(1), { origin: { from: 'a' } }); right.hand(tell(1)) })).toMatch(/not the next one/)
+    expect(found(({ right, a }) => { a.send(tell(1), { private: true }); right.hand(tell(1)) })).toMatch(/not the next one/)
+    expect(found(({ right, a }) => { a.send(tell(1)); right.hand(tell(1), undefined, undefined, true) })).toMatch(/not the next one.*private/)
   })
 
   it('a frame handed back to the end that sent it', () => {
