@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // A link carried on a message port: a browser's `MessagePort`, Node's `worker_threads` port, or Electron's
 // `MessagePortMain`. None is imported.
 import { once, type Message, type Transport } from './transport.js'
@@ -28,7 +29,7 @@ export type MessagePortLike = { postMessage(message: unknown): void; close(): vo
  * A transport over a message port. A port closing is not told to the other end everywhere, so closing says so
  * first, as a message of its own after everything sent before it.
  */
-export function port(of: MessagePortLike): Transport {
+export function port(of: MessagePortLike): Transport & Disposable {
   const hears: Array<(message: Message) => void> = []
   /** Messages received before the first `onData` listener is attached, delivered in order when one attaches. */
   const queued: Message[] = []
@@ -70,6 +71,15 @@ export function port(of: MessagePortLike): Transport {
       else closes.fire()
     })
   }
+  const close = (): void => {
+    if (closes.fired || closing) return
+    closing = true
+    try {
+      try { of.postMessage(null) } finally { of.close() }
+    } finally {
+      closes.fire()
+    }
+  }
   return {
     send: (message) => { if (!closes.fired && !closing) of.postMessage(message) },
     onData: (heard) => {
@@ -89,14 +99,7 @@ export function port(of: MessagePortLike): Transport {
       }
     },
     onClose: closes.add,
-    close: () => {
-      if (closes.fired || closing) return
-      closing = true
-      try {
-        try { of.postMessage(null) } finally { of.close() }
-      } finally {
-        closes.fire()
-      }
-    },
+    close,
+    [Symbol.dispose]: close,
   }
 }

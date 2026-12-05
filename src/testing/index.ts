@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // What a spec of a link is written with, here and anywhere an end of a link is built: two ends in memory whose
 // directions are lanes of a schedule, and the scenarios themselves, to be run over any pair of ends. The schedule
 // that runs a scenario under every order is `@apackdev/orderings`, which whoever uses this entry installs.
@@ -42,7 +43,7 @@ export function scheduledPair(
   schedule: Schedule,
   names: readonly [string, string] = ['a', 'b'],
   options: ScheduledOptions = {},
-): [Transport, Transport] {
+): [Transport & Disposable, Transport & Disposable] {
   const [there, back] = options.lanes ?? [{ label: `${names[0]} to ${names[1]}` }, { label: `${names[1]} to ${names[0]}` }]
   if (!options.tracked) {
     return memoryPair((run) => schedule.later(there, run), (run) => schedule.later(back, run))
@@ -55,13 +56,17 @@ export function scheduledPair(
     (run) => schedule.later(there, () => { schedule.write(resB); run() }, { tracked: true }),
     (run) => schedule.later(back, () => { schedule.write(resA); run() }, { tracked: true }),
   )
-  const wrap = (transport: Transport, resource: Resource): Transport => ({
-    ...transport,
-    send: (message) => { schedule.write(resource); transport.send(message) },
-    onData: (heard) => { schedule.write(resource); transport.onData(heard) },
-    onClose: (closed) => { schedule.write(resource); transport.onClose(closed) },
-    close: () => { schedule.write(resource); transport.close() },
-  })
+  const wrap = (transport: Transport, resource: Resource): Transport & Disposable => {
+    const close = (): void => { schedule.write(resource); transport.close() }
+    return {
+      ...transport,
+      send: (message) => { schedule.write(resource); transport.send(message) },
+      onData: (heard) => { schedule.write(resource); transport.onData(heard) },
+      onClose: (closed) => { schedule.write(resource); transport.onClose(closed) },
+      close,
+      [Symbol.dispose]: close,
+    }
+  }
   return [wrap(left, resA), wrap(right, resB)]
 }
 
@@ -93,6 +98,7 @@ export function trackedLink<L extends Link>(link: L, schedule: Schedule, resourc
       return () => { schedule.write(resource); stop() }
     },
     close: (bye) => { schedule.write(resource); link.close(bye) },
+    [Symbol.dispose]: () => { schedule.write(resource); link.close() },
     drain: () => { schedule.write(resource); return link.drain() },
     kept: () => { schedule.read(resource); return link.kept() },
     waiting: () => { schedule.read(resource); return link.waiting() },
@@ -140,8 +146,10 @@ export function trackedJoin(link: Link, mine: Port, schedule: Schedule, resource
       )
       if (!following.caughtUp) return following
       const caughtUp = following.caughtUp.bind(following)
+      const stop = (): void => { following.stop() }
       return {
-        stop: () => { following.stop() },
+        stop,
+        [Symbol.dispose]: () => { stop() },
         caughtUp: (then, soon) => { caughtUp(() => { schedule.write(resource); then() }, soon) },
       }
     },
@@ -158,7 +166,8 @@ export function trackedJoin(link: Link, mine: Port, schedule: Schedule, resource
     follow: (feature, view, args, shown, over, how) => {
       schedule.write(resource)
       const following = remote.follow(feature, view, args, shown, over, how)
-      return { stop: () => { schedule.write(resource); following.stop() } }
+      const stop = (): void => { schedule.write(resource); following.stop() }
+      return { stop, [Symbol.dispose]: () => { stop() } }
     },
     drain: () => { schedule.write(resource); return remote.drain() },
   }
@@ -223,7 +232,11 @@ export function memoryEnds(
   if (!held || !modelRes) return { a, b }
   const wrapModel = <L extends Link>(link: L, name: string): L => {
     const modeled = held.end(link, name)
-    return { ...modeled, close: (bye) => { schedule.write(modelRes); modeled.close(bye) } }
+    return {
+      ...modeled,
+      close: (bye) => { schedule.write(modelRes); modeled.close(bye) },
+      [Symbol.dispose]: () => { schedule.write(modelRes); modeled.close() },
+    }
   }
   return { a: wrapModel(a, names[0]), b: wrapModel(b, names[1]) }
 }

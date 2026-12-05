@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // What gives a link's ids their meaning. A link carries frames in order and knows nothing of what they are for; a
 // peer matches an ask to its answer and a followed view to what it is shown, for one system at one end.
 //
@@ -40,6 +41,8 @@ export interface Port {
 
 export interface Following {
   stop(): void
+  /** Stops following this view. Equivalent to `stop()`. */
+  [Symbol.dispose]?(): void
   /**
    * Calls `then` once this view has been shown everything kept before the call. `soon` says something is
    * blocked on it. Offered by a system that runs views; one reached across a link has none.
@@ -47,8 +50,16 @@ export interface Following {
   caughtUp?(then: () => void, soon: boolean): void
 }
 
-/** A remote system reached across a link: what `join` returns, with a peer-hold-aware `drain()` barrier. */
+/** A remote system reached across a link: what `join` returns, with `Disposable` view subscriptions and a peer-hold-aware `drain()` barrier. */
 export interface Peer extends Port {
+  follow(
+    feature: string,
+    view: string,
+    args: unknown,
+    shown: (update: unknown, how?: Sending) => void,
+    over: (failure: Failure, how?: Sending) => void,
+    how?: Sending,
+  ): Following & Disposable
   /**
    * Resolves to `true` once every frame emitted through this peer before this call has left the peer hold (after
    * active views' `caughtUp` callbacks settle) and been acknowledged by the other end of the link, or to `false`
@@ -496,7 +507,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
       return () => { if (asked.delete(id)) { settle(); hand({ frame: { kind: 'left', id } }) } }
     },
     follow: (feature, view, args, shown, over, how) => {
-      if (closed) { over(disconnected()); return { stop: () => {} } }
+      if (closed) { over(disconnected()); return { stop: () => {}, [Symbol.dispose]: () => {} } }
       const id = ++views
       followed.set(id, { shown, over })
       hand({
@@ -504,7 +515,8 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
         ...(how ? { how } : {}),
         refused: () => { if (followed.delete(id)) over(unsendable()); return undefined },
       })
-      return { stop: () => { if (followed.delete(id)) hand({ frame: { kind: 'unfollow', id } }) } }
+      const stop = (): void => { if (followed.delete(id)) hand({ frame: { kind: 'unfollow', id } }) }
+      return { stop, [Symbol.dispose]: () => { stop() } }
     },
     drain: () => {
       if (closed) return Promise.resolve(false)

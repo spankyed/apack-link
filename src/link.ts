@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // One end of a link, on what it is handed: transports to be carried on, clocks to wait on, and whoever listens.
 // What an end does is `core.ts`, which sends nothing and waits on nothing. Here each thing that happens is told
 // to it (something sent, a message arriving, a connection closing, a clock running out) and what it says is to
@@ -52,6 +53,8 @@ export interface Link {
    * is gone for good.
    */
   close(bye?: Bye): void
+  /** Closes the link. Equivalent to `close()`. */
+  [Symbol.dispose](): void
   /**
    * Resolves to `true` once every frame accepted by `send` before this call has been acknowledged by the other end
    * (or immediately on an open link with nothing kept or waiting), or to `false` when the link ends (`onEnd`) before
@@ -411,6 +414,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       return register(ends, ended)
     },
     close: (bye) => { tell({ is: 'close', ...(bye ? { bye } : {}) }) },
+    [Symbol.dispose]: () => { tell({ is: 'close' }) },
     drain: () => {
       if (state.ending) return Promise.resolve(false)
       const waiting = state.waiting.length - state.waitingHead
@@ -466,6 +470,8 @@ export interface Accepting<Owner> {
    * to `take` after.
    */
   close(bye?: Bye): void
+  /** Closes every active session and open connection held by `accept`. Equivalent to `close()`. */
+  [Symbol.dispose](): void
 }
 
 /**
@@ -505,12 +511,25 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
     const closes = once()
     let first = true
     let closed = false
+    let closedUnderlying = false
+    /** Closes the underlying transport at most once across relay, shut, and turnAway. */
+    const closeUnderlying = (swallow: boolean): void => {
+      if (closedUnderlying) return
+      closedUnderlying = true
+      if (!swallow) { transport.close(); return }
+      try { transport.close() } catch { /* it has gone already */ }
+    }
     // What a link is handed: the connection, with what arrived first handed over again.
-    const relay: Transport = {
+    const relayClose = (): void => {
+      if (closed) return
+      closeUnderlying(false)
+    }
+    const relay: Transport & Disposable = {
       send: (message) => transport.send(message),
       onData: (heard) => { hears.push(heard) },
       onClose: (then) => { if (closed) then(); else closes.add(then) },
-      close: () => { if (!closed) transport.close() },
+      close: relayClose,
+      [Symbol.dispose]: relayClose,
       ...(transport.waiting ? { waiting: () => transport.waiting!() } : {}),
       ...(transport.most === undefined ? {} : { most: transport.most }),
     }
@@ -523,7 +542,7 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
       if (closed) return
       closed = true
       untrack()
-      try { transport.close() } catch { /* it has gone already */ }
+      closeUnderlying(true)
     }
     const mine = open.get(owner) ?? new Set()
     open.set(owner, mine.add(shut))
@@ -538,7 +557,7 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
       if (saying !== 'nothing') {
         try { transport.send(codec.list([codec.encode({ link: LINK, session: '', taken: 0 } satisfies Hello), ...(saying === 'lost' ? [codec.encode({ lost: true } satisfies Lost)] : [])])) } catch { /* it has gone already, which says as much */ }
       }
-      try { transport.close() } catch { /* it has gone already */ }
+      closeUnderlying(true)
     }
     transport.onClose(() => {
       closed = true
@@ -606,5 +625,5 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
     closedAll = true
     for (const owner of new Set<Owner>([...sessions.keys(), ...open.keys()])) dropOwner(owner, bye)
   }
-  return { take, gone, close }
+  return { take, gone, close, [Symbol.dispose]: () => { close() } }
 }
