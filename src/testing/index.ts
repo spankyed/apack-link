@@ -3,7 +3,7 @@
 // that runs a scenario under every order is `@apackdev/orderings`, which whoever uses this entry installs.
 import { dial, listen, type Link, type Listener, type Options, type Prepared, type Sending } from '../link.js'
 import type { Frame } from '../frames.js'
-import { join, type Following, type JoinOptions, type Port } from '../peer.js'
+import { join, type Following, type JoinOptions, type Peer, type Port } from '../peer.js'
 import { memoryPair, type Transport } from '../transport.js'
 import type { Model } from './model.js'
 import type { Ends } from './scenarios.js'
@@ -117,7 +117,7 @@ const trackedJoined = new WeakSet<Link>()
  * Joins `link` and `mine` while attributing every peer-hold, port-call, async answer/view callback, and `caughtUp`
  * callback mutation on this end to `resource` for wakeup-tree DPOR.
  */
-export function trackedJoin(link: Link, mine: Port, schedule: Schedule, resource: Resource, options?: JoinOptions): Port {
+export function trackedJoin(link: Link, mine: Port, schedule: Schedule, resource: Resource, options?: JoinOptions): Peer {
   if (trackedJoined.has(link)) throw new TypeError('A link can only be joined once')
   const trackedMine: Port = {
     tell: (to, event, how) => { mine.tell(to, event, how) },
@@ -160,6 +160,7 @@ export function trackedJoin(link: Link, mine: Port, schedule: Schedule, resource
       const following = remote.follow(feature, view, args, shown, over, how)
       return { stop: () => { schedule.write(resource); following.stop() } }
     },
+    drain: () => { schedule.write(resource); return remote.drain() },
   }
 }
 

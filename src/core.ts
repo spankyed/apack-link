@@ -474,8 +474,11 @@ export interface State {
   waiting: Ready[]
   waitingHead: number
   waitingSize: number
-  /** Pending `drain()` barriers: `behind` waiting slots must be numbered before pinning `seq`, then wait for `released >= seq`. */
-  drains: Array<{ readonly id: number; behind: number; seq: number }>
+  /** Pending `drain()` barriers in FIFO order from `drainsHead`: `[drainsHead..pinHead-1]` await `released >= seq`, `[pinHead..length-1]` await `waitingPopped >= target` to pin `seq`. */
+  drains: Array<{ readonly id: number; readonly target: number; seq: number }>
+  drainsHead: number
+  pinHead: number
+  waitingPopped: number
   /** For each view with a result waiting, that result: a later one takes its place. */
   showing: Map<number, Ready>
   /** The parts of a frame arriving in parts, so far, and how many bytes they were as they crossed. */
@@ -506,7 +509,7 @@ export interface State {
 
 /** What an end holds before anything has happened. */
 export function start(): State {
-  return { sent: 0, heard: 0, released: 0, kept: [], keptHead: 0, keptSize: 0, waiting: [], waitingHead: 0, waitingSize: 0, drains: [], showing: new Map(), failed: 0, owed: 0, asked: 0, tapped: false, timers: 0, taking: [] }
+  return { sent: 0, heard: 0, released: 0, kept: [], keptHead: 0, keptSize: 0, waiting: [], waitingHead: 0, waitingSize: 0, drains: [], drainsHead: 0, pinHead: 0, waitingPopped: 0, showing: new Map(), failed: 0, owed: 0, asked: 0, tapped: false, timers: 0, taking: [] }
 }
 
 /**
@@ -700,8 +703,11 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     s.waiting = []
     s.waitingHead = 0
     s.waitingSize = 0
-    const pendingDrains = s.drains
+    const pendingDrains = s.drains.slice(s.drainsHead)
     s.drains = []
+    s.drainsHead = 0
+    s.pinHead = 0
+    s.waitingPopped = 0
     s.showing.clear()
     delete s.parting
     const was = s.now
@@ -710,8 +716,8 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     delete s.pending
     if (waited) out.push({ do: 'close', on: waited.id, thrown: 'reported' })
     if (was) out.push({ do: 'close', on: was.id, thrown: 'reported' })
-    out.push({ do: 'ended', ending: why })
     for (const one of pendingDrains) out.push({ do: 'drained', id: one.id })
+    out.push({ do: 'ended', ending: why })
   }
   /** Stops watching a quiet connection once this end is owed nothing. */
   const unwatch = (): void => {
@@ -737,13 +743,19 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       s.kept = s.kept.slice(s.keptHead)
       s.keptHead = 0
     }
-    let write = 0
-    for (let read = 0; read < s.drains.length; read++) {
-      const one = s.drains[read]!
-      if (one.behind === 0 && s.released >= one.seq) out.push({ do: 'drained', id: one.id })
-      else s.drains[write++] = one
+    while (s.drainsHead < s.pinHead && s.released >= s.drains[s.drainsHead]!.seq) {
+      out.push({ do: 'drained', id: s.drains[s.drainsHead]!.id })
+      s.drains[s.drainsHead++] = undefined as never
     }
-    s.drains.length = write
+    if (s.drainsHead === s.drains.length) {
+      s.drains = []
+      s.drainsHead = 0
+      s.pinHead = 0
+    } else if (s.drainsHead >= COMPACT_AT && s.drainsHead * 2 >= s.drains.length) {
+      s.drains = s.drains.slice(s.drainsHead)
+      s.pinHead -= s.drainsHead
+      s.drainsHead = 0
+    }
     return true
   }
 
@@ -876,8 +888,12 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       s.waitingSize -= one.size
       if (one.view !== undefined && s.showing.get(one.view) === one) s.showing.delete(one.view)
       number(one)
-      for (const barrier of s.drains) {
-        if (barrier.behind > 0 && --barrier.behind === 0) barrier.seq = s.sent
+      if (s.pinHead < s.drains.length) {
+        s.waitingPopped++
+        while (s.pinHead < s.drains.length && s.drains[s.pinHead]!.target <= s.waitingPopped) {
+          s.drains[s.pinHead++]!.seq = s.sent
+        }
+        if (s.pinHead === s.drains.length) s.waitingPopped = 0
       }
     }
     if (s.waitingHead === s.waiting.length) {
@@ -1257,7 +1273,11 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       case 'drain': {
         const waiting = waitingLen()
         if (s.ending || (!waiting && !keptLen())) out.push({ do: 'drained', id: event.id })
-        else s.drains.push(waiting ? { id: event.id, behind: waiting, seq: 0 } : { id: event.id, behind: 0, seq: s.sent })
+        else if (waiting) s.drains.push({ id: event.id, target: s.waitingPopped + waiting, seq: 0 })
+        else {
+          s.drains.push({ id: event.id, target: 0, seq: s.sent })
+          s.pinHead = s.drains.length
+        }
         break
       }
     }

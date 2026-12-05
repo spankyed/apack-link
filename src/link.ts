@@ -243,9 +243,10 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
   let connections = 0
   /** What calls off each thing on a clock, by its number. */
   const calledOff = new Map<number, () => void>()
-  /** Pending `drain()` resolvers, by their barrier id. */
+  /** Pending `drain()` resolvers, by their barrier id, and the latest coalescable barrier. */
   const drains = new Map<number, () => void>()
   let drainIds = 0
+  let currentDrain: { readonly id: number; readonly promise: Promise<void> } | undefined
   /** Tells each tap. A tap that throws is not this link's to report, and does not stop it. */
   const tap = (traffic: Traffic): void => {
     for (const entry of [...taps]) if (entry.active) try { entry.fn(traffic) } catch { /* the tap's */ }
@@ -339,6 +340,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
         for (const entry of [...ends]) if (entry.active) try { entry.fn(effect.ending) } catch (error) { report(error) }
         return
       case 'drained': {
+        if (currentDrain?.id === effect.id) currentDrain = undefined
         const resolve = drains.get(effect.id)
         drains.delete(effect.id)
         resolve?.()
@@ -394,6 +396,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
         prepared.delete(what)
         one = was
       } else one = ready(set, what, how)
+      currentDrain = undefined
       tell({ is: 'send', one, backlog: backlog(state.now?.id) })
     }) as Link['send'],
     onFrame: (hear) => register(hears, hear),
@@ -408,11 +411,17 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       return register(ends, ended)
     },
     close: (bye) => { tell({ is: 'close', ...(bye ? { bye } : {}) }) },
-    drain: () => new Promise<void>((resolve) => {
+    drain: () => {
+      if (currentDrain) return currentDrain.promise
       const id = ++drainIds
-      drains.set(id, resolve)
-      tell({ is: 'drain', id })
-    }),
+      let done = false
+      const promise = new Promise<void>((resolve) => {
+        drains.set(id, () => { done = true; resolve() })
+        tell({ is: 'drain', id })
+      })
+      if (!done) currentDrain = { id, promise }
+      return promise
+    },
     carry,
     kept: () => state.kept.length - state.keptHead,
     awaiting: () => {

@@ -3,8 +3,8 @@
 // peer-hold boundary, and deterministic @apackdev/orderings schedules.
 import { describe, expect, it } from 'vitest'
 import { auditIndependence, everyOrder, type Schedule } from '@apackdev/orderings'
-import { dial, join, listen, memoryPair, type Ending, type Frame, type Link } from '../src/index.ts'
-import { desk, droppingMemoryEnds, memoryEnds, scheduledPair, trackedLater, trackedLink, underModel } from '../src/testing/index.ts'
+import { accept, dial, join, listen, memoryPair, type Ending, type Frame, type Link, type Peer } from '../src/index.ts'
+import { desk, droppingMemoryEnds, memoryEnds, scheduledPair, trackedJoin, trackedLater, trackedLink, underModel } from '../src/testing/index.ts'
 
 const turn = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve) })
 const tell = (event: unknown): Frame => ({ kind: 'tell', to: 'x', event })
@@ -370,49 +370,133 @@ describe('Link.drain()', () => {
     expect(await settled(drainFromOnFrame!)).toBe(true)
     expect(heardA).toEqual([tell('reply')])
 
-    // Pending drain resolves after onEnd runs, and drain() called inside onEnd resolves immediately
-    let pendingResolvedAfterEnd = false
+    // Pending drain resolves after onEnd runs AND strictly ahead of any drain() called inside onEnd
+    const resolutionOrder: string[] = []
     const [l2] = memoryPair()
     const a2 = dial(l2)
     let endedFlag = false
     a2.onEnd(() => {
       endedFlag = true
-      drainFromOnEnd = a2.drain()
+      drainFromOnEnd = a2.drain().then(() => { resolutionOrder.push('from-onEnd') })
     })
     a2.send(tell('pending'))
-    const pending = a2.drain().then(() => { pendingResolvedAfterEnd = endedFlag })
+    const pending = a2.drain().then(() => {
+      expect(endedFlag).toBe(true)
+      resolutionOrder.push('before-close')
+    })
     a2.close()
-    await pending
-    expect(pendingResolvedAfterEnd).toBe(true)
-    expect(await settled(drainFromOnEnd!)).toBe(true)
+    await Promise.all([pending, drainFromOnEnd!])
+    expect(resolutionOrder).toEqual(['before-close', 'from-onEnd'])
     expect(onEndRanBeforeDrain).toBe(false)
     a.close()
     expect(onEndRanBeforeDrain).toBe(true)
   })
 
-  it('covers frames already passed to link.send(), not frames still held in join() waiting for caughtUp', async () => {
+  it('coalesces repeated drain() calls at the same watermark and handles thousands of backpressured barriers in O(1) amortized', async () => {
+    const [bare, right] = memoryPair()
+    const a = dial(right, { bound: { kept: { frames: 2, size: 1 << 20 }, waiting: { frames: 4096, size: 16 << 20 } } })
+    bare.send(wire(HELLO))
+    await turn()
+
+    // Repeated drain() calls with no intervening send() coalesce to the same Promise (bounded memory on stalled link)
+    a.send(tell('one'))
+    const p1 = a.drain()
+    const p2 = a.drain()
+    const p3 = a.drain()
+    expect(p2).toBe(p1)
+    expect(p3).toBe(p1)
+    // A new send() invalidates the coalesced barrier so the next drain captures the new watermark
+    a.send(tell('two'))
+    const p4 = a.drain()
+    expect(p4).not.toBe(p1)
+    bare.send(wire({ taken: 1 }))
+    await turn()
+    expect([await settled(p1), await settled(p4)]).toEqual([true, false])
+    bare.send(wire({ taken: 2 }))
+    await turn()
+    expect(await settled(p4)).toBe(true)
+
+    // 2,000 backpressured frames + 2,000 distinct drain barriers + trickle acks (O(1) amortized, triggers compaction)
+    const count = 2000
+    const barriers: Array<Promise<void>> = []
+    for (let i = 1; i <= count; i++) {
+      a.send(tell(i))
+      barriers.push(a.drain())
+    }
+    const resolved = new Array<boolean>(count).fill(false)
+    barriers.forEach((p, idx) => { void p.then(() => { resolved[idx] = true }) })
+    await turn()
+    expect(resolved[0]).toBe(false)
+
+    // Trickle acks 1-by-1: every barrier resolves on its exact seq without quadratic stall
+    for (let seq = 3; seq <= 2 + count; seq++) {
+      bare.send(wire({ taken: seq }))
+    }
+    await turn()
+    await Promise.all(barriers)
+    expect(resolved.every(Boolean)).toBe(true)
+    expect([a.kept(), a.waiting()]).toEqual([0, 0])
+  })
+
+  it('works on an accept()ed Link and coordinates peer-hold + link acks via Peer.drain()', async () => {
+    // 1. accept()ed Link preserves drain() across rest destructuring
+    const [lAcc, rAcc] = memoryPair()
+    let accepted: Link | undefined
+    const accepting = accept<string>((link) => { accepted = link })
+    const client = dial(lAcc)
+    const clientHeard: Frame[] = []
+    client.onFrame((f) => { clientHeard.push(f) })
+    accepting.take(rAcc, 'owner-1')
+    await turn()
+    expect(accepted).toBeDefined()
+    accepted!.send(tell('from-accepted'))
+    await accepted!.drain()
+    expect(clientHeard).toEqual([tell('from-accepted')])
+    accepting.close()
+
+    // 2. Peer.drain() waits for held frames to release from caughtUp AND be acked by peer (distinct watermarks!)
     const [left, right] = memoryPair()
     const a = dial(left)
     const b = listen(right)
-    let releaseCaughtUp: (() => void) | undefined
-    const toB = join(a, desk({ follow: () => ({ caughtUp: (then) => { releaseCaughtUp = then } }) }).port)
+    const releases: Array<() => void> = []
+    const toB: Peer = join(a, desk({ follow: () => ({ caughtUp: (then) => { releases.push(then) } }) }).port)
     const backend = desk()
     join(b, backend.port)
-    // Start a view on a (followed from b) so a's peer hold engages
-    const toA = join(listen(memoryPair()[1]), desk().port)
-    void toA
-    // Use b's link directly to follow a view on a
     b.send({ kind: 'follow', id: 1, feature: 'f', view: 'v', args: {} })
     await turn()
-    // This tell is held in join() until releaseCaughtUp() runs — link has nothing kept or waiting yet
-    toB.tell('x', 'held-event')
+
+    // Held tell #1 -> link.drain() resolves immediately, but toB.drain() waits for hold + peer ack!
+    toB.tell('x', 'held-1')
+    const peerDrain1 = toB.drain()
     expect(await settled(a.drain())).toBe(true)
-    expect(backend.told).toEqual([])
-    // Once caughtUp releases the hold, link.drain() waits for acknowledgement of the released frame
-    releaseCaughtUp!()
-    const afterRelease = a.drain()
-    await afterRelease
-    expect(backend.told).toEqual([{ to: 'x', event: 'held-event' }])
+    expect(await settled(peerDrain1)).toBe(false)
+
+    // Held tell #2 -> second barrier captures its own watermark
+    toB.tell('x', 'held-2')
+    const peerDrain2 = toB.drain()
+    expect(await settled(peerDrain2)).toBe(false)
+
+    // Release ONLY round 1 -> peerDrain1 resolves once held-1 is acked; peerDrain2 stays pending!
+    releases.shift()!()
+    await peerDrain1
+    expect(backend.told).toEqual([{ to: 'x', event: 'held-1' }])
+    expect(await settled(peerDrain2)).toBe(false)
+
+    // Release round 2 -> peerDrain2 resolves once held-2 is acked
+    releases.shift()!()
+    await peerDrain2
+    expect(backend.told).toEqual([{ to: 'x', event: 'held-1' }, { to: 'x', event: 'held-2' }])
+
+    // Peer.drain() when nothing is held delegates directly to link.drain()
+    expect(await settled(toB.drain())).toBe(true)
+
+    // Peer.drain() while held resolves cleanly if link closes before caughtUp ever fires
+    toB.tell('x', 'never-released')
+    const deadDrain = toB.drain()
+    expect(await settled(deadDrain)).toBe(false)
+    a.close()
+    await deadDrain
+    expect(await settled(toB.drain())).toBe(true)
   })
 })
 
@@ -518,13 +602,18 @@ describe('Link.drain() under @apackdev/orderings', () => {
       const a: Link = trackedLink(dial(left, { later: trackedLater(schedule, { label: 'laterA' }, resA) }), schedule, resA)
       const b: Link = trackedLink(listen(right, { later: trackedLater(schedule, { label: 'laterB' }, resB) }), schedule, resB)
       let drained = false
+      const peerB = trackedJoin(b, desk().port, schedule, resB)
+      let peerDrained = false
       schedule.does('a',
         ['send', () => { a.send(tell(1)) }],
         ['drain', () => { void a.drain().then(() => { drained = true }) }],
       )
-      schedule.does('b', ['send', () => { b.send(tell(2)) }])
+      schedule.does('b',
+        ['tell', () => { peerB.tell('x', 2) }],
+        ['peer drain', () => { void peerB.drain().then(() => { peerDrained = true }) }],
+      )
       return () => {
-        expect(drained).toBe(true)
+        expect([drained, peerDrained]).toEqual([true, true])
       }
     }
     expect(await everyOrder(scenario)).toBeGreaterThan(0)

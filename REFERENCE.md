@@ -241,7 +241,7 @@ type Id = number
 Joins a system to the other end of a link: `mine` is what this system offers, and what is returned is what the other does.
 
 ```ts
-join(link: Link, mine: Port, options?: JoinOptions): Port
+join(link: Link, mine: Port, options?: JoinOptions): Peer
 ```
 
 ### `JoinOptions`
@@ -475,6 +475,21 @@ How an ask ended. A system's own outcomes pass through as they are; these are th
 
 ```ts
 type Outcome = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly failure: Failure }
+```
+
+### `Peer`
+
+A remote system reached across a link: what `join` returns, with a peer-hold-aware `drain()` barrier.
+
+```ts
+interface Peer extends Port {
+  /**
+   * Resolves once every frame emitted through this peer before this call has left the peer hold (after active
+   * views' `caughtUp` callbacks settle) and been acknowledged by the other end of the link, or when the link
+   * ends, whichever comes first.
+   */
+  drain(): Promise<void>
+}
 ```
 
 ### `port`
@@ -987,7 +1002,7 @@ Joins `link` and `mine` while attributing every peer-hold, port-call, async answ
 callback mutation on this end to `resource` for wakeup-tree DPOR.
 
 ```ts
-trackedJoin(link: Link, mine: Port, schedule: Schedule, resource: Resource, options?: JoinOptions): Port
+trackedJoin(link: Link, mine: Port, schedule: Schedule, resource: Resource, options?: JoinOptions): Peer
 ```
 
 ### `trackedLater`

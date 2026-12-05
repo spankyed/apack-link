@@ -188,7 +188,7 @@ export function space(script: Script): { readonly states: number; readonly rests
         const index = end.draining.findIndex((one) => one.id === effect.id)
         if (index < 0) fail(`${end.session} resolved unknown or duplicate drain ${effect.id}`)
         const [one] = end.draining.splice(index, 1)
-        if (!end.ended && one!.sent > 0) {
+        if (!end.state.ending && one!.sent > 0) {
           const peer = world.ends.find((other, otherAt) => otherAt !== at && other.from === at)
           if (!peer || peer.got < one!.sent) fail(`${end.session} resolved drain ${effect.id} after ${one!.sent} sent, but peer only got ${peer?.got ?? 0}`)
         }
@@ -203,7 +203,7 @@ export function space(script: Script): { readonly states: number; readonly rests
     if (state.taking.length) fail(`${end.session} is left taking a message`)
     if (state.ending) {
       // An end that has ended holds nothing, is on nothing and waits on nothing.
-      const left = [state.now && 'a connection', state.pending && 'a connection waiting', state.parting && 'a frame in parts', (state.kept.length - state.keptHead || state.keptHead) && 'what it kept', (state.waiting.length - state.waitingHead || state.waitingHead) && 'what waited', state.drains.length && 'a drain', end.draining.length && 'an unresolved drain', state.showing.size && 'a result waiting', (state.keptSize || state.waitingSize) && 'a size', (state.reopening ?? state.holding ?? state.watching) !== undefined && 'a clock', end.timers.length && 'something on a clock'].filter(Boolean)
+      const left = [state.now && 'a connection', state.pending && 'a connection waiting', state.parting && 'a frame in parts', (state.kept.length - state.keptHead || state.keptHead) && 'what it kept', (state.waiting.length - state.waitingHead || state.waitingHead) && 'what waited', (state.drains.length - state.drainsHead || state.drainsHead || state.pinHead || state.waitingPopped) && 'a drain', end.draining.length && 'an unresolved drain', state.showing.size && 'a result waiting', (state.keptSize || state.waitingSize) && 'a size', (state.reopening ?? state.holding ?? state.watching) !== undefined && 'a clock', end.timers.length && 'something on a clock'].filter(Boolean)
       if (left.length) fail(`${end.session} ended and still has ${left.join(', ')}`)
       return
     }
@@ -216,16 +216,30 @@ export function space(script: Script): { readonly states: number; readonly rests
     if (kept.some((one, at) => one.seq !== state.released + 1 + at) || state.released + kept.length !== state.sent) fail(`${end.session} keeps ${kept.map((one) => one.seq).join(',')}, having sent ${state.sent} and let go up to ${state.released}`)
     if (state.keptSize !== kept.reduce((sum, one) => sum + one.size, 0)) fail(`${end.session} counts ${state.keptSize} bytes kept, and keeps another number`)
     if (state.waitingSize !== waiting.reduce((sum, one) => sum + one.size, 0)) fail(`${end.session} counts ${state.waitingSize} bytes waiting, and has another number wait`)
-    if (state.drains.length !== end.draining.length) fail(`${end.session} holds ${state.drains.length} core drains but ${end.draining.length} pending drains`)
-    for (let i = 0; i < state.drains.length; i++) {
-      const d = state.drains[i]!
-      if (d.behind > 0 ? d.behind > waiting.length || d.seq !== 0 : d.seq <= state.released || d.seq > state.sent) {
-        fail(`${end.session} has invalid drain barrier ${JSON.stringify(d)} (waiting=${waiting.length}, released=${state.released}, sent=${state.sent})`)
-      }
-      if (i > 0) {
-        const prev = state.drains[i - 1]!
-        if (prev.behind > d.behind || (prev.behind === 0 && d.behind === 0 && prev.seq > d.seq)) {
-          fail(`${end.session} has out-of-order drain barriers ${JSON.stringify(prev)} before ${JSON.stringify(d)}`)
+    if (state.drainsHead < 0 || state.pinHead < state.drainsHead || state.pinHead > state.drains.length) {
+      fail(`${end.session} has invalid drain heads drainsHead=${state.drainsHead} pinHead=${state.pinHead} len=${state.drains.length}`)
+    }
+    if (state.pinHead === state.drains.length && state.waitingPopped !== 0) {
+      fail(`${end.session} has stale waitingPopped=${state.waitingPopped} with no unpinned drains`)
+    }
+    const activeDrains = state.drains.slice(state.drainsHead)
+    if (activeDrains.length !== end.draining.length) fail(`${end.session} holds ${activeDrains.length} core drains but ${end.draining.length} pending drains`)
+    const pinnedCount = state.pinHead - state.drainsHead
+    for (let i = 0; i < activeDrains.length; i++) {
+      const d = activeDrains[i]!
+      if (i < pinnedCount) {
+        if (d.seq <= state.released || d.seq > state.sent) {
+          fail(`${end.session} has invalid pinned drain barrier ${JSON.stringify(d)} (released=${state.released}, sent=${state.sent})`)
+        }
+        if (i > 0 && activeDrains[i - 1]!.seq > d.seq) {
+          fail(`${end.session} has out-of-order pinned drains ${JSON.stringify(activeDrains[i - 1])} before ${JSON.stringify(d)}`)
+        }
+      } else {
+        if (d.seq !== 0 || d.target <= state.waitingPopped || d.target > state.waitingPopped + waiting.length) {
+          fail(`${end.session} has invalid unpinned drain barrier ${JSON.stringify(d)} (waitingPopped=${state.waitingPopped}, waiting=${waiting.length})`)
+        }
+        if (i > pinnedCount && activeDrains[i - 1]!.target > d.target) {
+          fail(`${end.session} has out-of-order unpinned drains ${JSON.stringify(activeDrains[i - 1])} before ${JSON.stringify(d)}`)
         }
       }
     }
@@ -353,9 +367,11 @@ export function space(script: Script): { readonly states: number; readonly rests
   const key = (world: World): string => JSON.stringify(world, function (this: unknown, name, value: unknown) {
     if (value instanceof Map) return [...value]
     if (value === Infinity) return 'any'
-    if (name === 'keptHead' || name === 'waitingHead') return undefined
+    if (name === 'keptHead' || name === 'waitingHead' || name === 'drainsHead') return undefined
     if (name === 'kept' && Array.isArray(value)) return value.slice((this as State).keptHead)
     if (name === 'waiting' && Array.isArray(value)) return value.slice((this as State).waitingHead)
+    if (name === 'drains' && Array.isArray(value)) return value.slice((this as State).drainsHead)
+    if (name === 'pinHead' && typeof value === 'number') return value - (this as State).drainsHead
     if (name === 'timers' && typeof value === 'number') return undefined
     if (name === 'timers' && Array.isArray(value)) {
       const { state } = this as End
