@@ -189,6 +189,11 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
     phase = 'closed'
     try { duplex.end() } finally { closes.fire() }
   }
+  const resumeIfLive = (): void => {
+    if (phase === 'live' && !duplex.destroyed && !duplex.readableEnded && !duplex.readableAborted && duplex.errored == null) {
+      duplex.resume?.()
+    }
+  }
   return {
     send: (message) => {
       if (phase === 'closed' || duplex.destroyed || duplex.writableEnded || duplex.errored != null) return
@@ -229,12 +234,11 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
             }
           }
           if (takeError) throw takeError.error
+          resumeIfLive()
         })
       } else {
         phase = 'live'
-      }
-      if (!duplex.destroyed && !duplex.readableEnded && !duplex.readableAborted && duplex.errored == null) {
-        duplex.resume?.()
+        resumeIfLive()
       }
     },
     onClose: closes.add,

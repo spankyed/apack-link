@@ -238,8 +238,8 @@ Every size a link counts or reports is in bytes, of text as UTF-8.
 
 ### What may be seen
 
-- **What caused and originated a frame crosses with it.** `send(frame, { cause, origin })`, and `onFrame` hears both
-  `cause` and `origin`. `origin` is peer-supplied and unauthenticated: hosts must not use `origin.from` for
+- **What caused and originated a frame crosses with it.** `send(frame, { cause, origin, private })`, and `onFrame`
+  hears `cause`, `origin`, and `isPrivate`. `origin` is peer-supplied and unauthenticated: hosts must not use `origin.from` for
   authorization, and forwarding an inbound `how` passes the remote `origin` through unless replaced or omitted.
 - **A tap never sees what a frame carries.** `onTraffic` is told of each frame that begins after it is added, out
   and in: its direction, number, kind, id, name, size, cause and origin. Of one sent `{ private: true }`, only that
