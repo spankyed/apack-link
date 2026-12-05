@@ -327,7 +327,8 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
     work.halted = true
     work.haltedHow = how
     forget(work)
-    work.halt?.(how)
+    if (how === undefined) work.halt?.()
+    else work.halt?.(how)
   }
 
   const answer = (id: Id, to: string, name: string, args: unknown, how: Sending | undefined): void => {
@@ -353,8 +354,10 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
       if (live()) { answering.delete(id); hand({ frame: failed(id, refused()) }) }
       return
     }
-    if (work.halted) gone(work.haltedHow)
-    else work.halt = gone
+    if (work.halted) {
+      if (work.haltedHow === undefined) gone()
+      else gone(work.haltedHow)
+    } else work.halt = gone
   }
 
   const run = (id: Id, feature: string, view: string, args: unknown, how: Sending | undefined): void => {
@@ -388,8 +391,15 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
       if (live()) end(refused())
       return
     }
-    if (work.halted) { following.stop(work.haltedHow); return }
-    work.halt = (stopHow) => following.stop(stopHow)
+    if (work.halted) {
+      if (work.haltedHow === undefined) following.stop()
+      else following.stop(work.haltedHow)
+      return
+    }
+    work.halt = (stopHow) => {
+      if (stopHow === undefined) following.stop()
+      else following.stop(stopHow)
+    }
     if (live() && following.caughtUp) {
       work.caughtUp = following.caughtUp.bind(following)
       caughtUpViews.add(work)

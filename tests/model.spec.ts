@@ -8,12 +8,12 @@ import { msgpack } from './support/msgpack.ts'
 
 /** An end that does what it is told to, and nothing a link does: it hands over what the spec says, when it says. */
 const puppet = (refuses: (frame: Frame) => boolean = () => false) => {
-  const hears: Array<(frame: Frame, cause?: string, origin?: Origin, isPrivate?: boolean) => void> = []
+  const hears: Array<(frame: Frame, cause?: string, origin?: Origin, isPrivate?: true) => void> = []
   const ends: Array<(ending: Ending) => void> = []
   const closed: Array<Bye | undefined> = []
   const made = {
     closed,
-    hand: (frame: Frame, cause?: string, origin?: Origin, isPrivate?: boolean) => { for (const hear of hears) hear(frame, cause, origin, isPrivate) },
+    hand: (frame: Frame, cause?: string, origin?: Origin, isPrivate?: true) => { for (const hear of hears) hear(frame, cause, origin, isPrivate) },
     end: (ending: Ending) => { for (const ended of ends) ended(ending) },
     link: {
       send: ((frame: Frame | Prepared) => { if (!('prepared' in frame) && refuses(frame)) throw new RangeError('refused') }) as Link['send'],

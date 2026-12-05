@@ -612,7 +612,7 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     let bAskCount = 0
     let bFollowCount = 0
     // Trigger re-entrant left/unfollow synchronously inside mine.ask/mine.follow using a custom sync link
-    const syncFrames: Array<(frame: import('../src/index.ts').Frame, cause?: string, origin?: import('../src/index.ts').Origin, isPrivate?: boolean) => void> = []
+    const syncFrames: Array<(frame: import('../src/index.ts').Frame, cause?: string, origin?: import('../src/index.ts').Origin, isPrivate?: true) => void> = []
     const fakeLink: import('../src/index.ts').Link = {
       send: () => {},
       prepare: (frame) => ({ prepared: frame.kind, size: 1 } as import('../src/index.ts').Prepared),
@@ -673,5 +673,52 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
         expect(backend.views[0]!.stoppedHow).toEqual(stopHow)
       }
     })
+  })
+
+  it('accepts { private: false } as non-private, ignores prototype-inherited private, and preserves 0-arg halt calls', async () => {
+    const [left, right] = memoryPair()
+    const a = dial(left)
+    const b = listen(right)
+    const rawFlags: Array<boolean | undefined> = []
+    b.onFrame((_frame, _cause, _origin, isPrivate) => { rawFlags.push(isPrivate) })
+    const toldHows: Array<import('../src/index.ts').Sending | undefined> = []
+    const haltArgCounts: number[] = []
+    join(b, {
+      tell: (_to, _event, how) => { toldHows.push(how) },
+      ask: () => (...args: unknown[]) => { haltArgCounts.push(args.length) },
+      follow: () => ({ stop: (...args: unknown[]) => { haltArgCounts.push(args.length) } }),
+    })
+    const toB = join(a, desk().port)
+
+    // Explicit { private: false } is accepted and delivered without private
+    toB.tell('svc', 'explicit-false', { cause: 'c1', private: false })
+    // Prototype-inherited private: true is ignored (Object.hasOwn semantics)
+    const inherited = Object.create({ private: true }) as import('../src/index.ts').Sending
+    toB.tell('svc', 'inherited-private', inherited)
+
+    // Bare cancel / bare stop invoke gone() / following.stop() with 0 arguments
+    const cancel = toB.ask('svc', 'Q', {}, () => {}, () => {})
+    const sub = toB.follow('f', 'v', {}, () => {}, () => {})
+    await new Promise((resolve) => setImmediate(resolve))
+    cancel()
+    sub.stop()
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(toldHows).toEqual([{ cause: 'c1' }, undefined])
+    expect(rawFlags.every((flag) => flag === undefined)).toBe(true)
+    expect(haltArgCounts).toEqual([0, 0])
+
+    // Also verify model() parity with Object.hasOwn on prototype-inherited private: true
+    const held = (await import('../src/testing/index.ts')).model()
+    const [ml, mr] = memoryPair()
+    const ma = held.end(dial(ml), 'a')
+    const mb = held.end(listen(mr), 'b')
+    ma.send({ kind: 'tell', to: 'svc', event: 'proto' }, inherited)
+    ma.send({ kind: 'tell', to: 'svc', event: 'explicit-false' }, { private: false })
+    await new Promise((resolve) => setImmediate(resolve))
+    ma.close()
+    mb.close()
+    await new Promise((resolve) => setImmediate(resolve))
+    held.check()
   })
 })

@@ -464,5 +464,52 @@ describe('stream() initialBytes', () => {
     fRace.emitEnd()
     await Promise.resolve()
     expect(raceEvents).toEqual(['data:joined-before-end', 'close'])
+
+    // 8. send() skips duplex.write() on an already-destroyed or errored duplex while initialBytes waits to drain,
+    //    but still writes on a half-closed (readableEnded only) duplex
+    for (const deadOpts of [{ destroyed: true }, { errored: new Error('EPIPE') }] as const) {
+      let writes = 0
+      const fDead = fakeDuplex(deadOpts)
+      const origWrite = fDead.duplex.write
+      fDead.duplex.write = (chunk: Uint8Array) => { writes++; return origWrite(chunk) }
+      const tDead = stream(fDead.duplex, { initialBytes: encodeText('tail') })
+      tDead.send('should-be-dropped')
+      expect(writes).toBe(0)
+      const evDead: string[] = []
+      tDead.onClose(() => { evDead.push('close') })
+      tDead.onData((m) => { evDead.push(`data:${m as string}`) })
+      await Promise.resolve()
+      expect(evDead).toEqual(['data:tail', 'close'])
+    }
+    {
+      let writes = 0
+      const fHalf = fakeDuplex({ readableEnded: true })
+      const origWrite = fHalf.duplex.write
+      fHalf.duplex.write = (chunk: Uint8Array) => { writes++; return origWrite(chunk) }
+      const tHalf = stream(fHalf.duplex, { initialBytes: encodeText('tail') })
+      tHalf.send('half-closed-write')
+      expect(writes).toBe(1)
+    }
+
+    // 9. close() before initialBytes microtask fires cancels delivery, and two onData listeners before microtask each receive initialBytes once
+    {
+      const fCancel = fakeDuplex()
+      const tCancel = stream(fCancel.duplex, { initialBytes: encodeText('dropped-on-close') })
+      const heard: Message[] = []
+      tCancel.onData((m) => { heard.push(m) })
+      tCancel.close()
+      await Promise.resolve()
+      expect(heard).toEqual([])
+    }
+    {
+      const fTwo = fakeDuplex()
+      const tTwo = stream(fTwo.duplex, { initialBytes: encodeText('once-each') })
+      const aHeard: Message[] = []
+      const bHeard: Message[] = []
+      tTwo.onData((m) => { aHeard.push(m) })
+      tTwo.onData((m) => { bHeard.push(m) })
+      await Promise.resolve()
+      expect([aHeard, bHeard]).toEqual([['once-each'], ['once-each']])
+    }
   })
 })

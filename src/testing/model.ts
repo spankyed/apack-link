@@ -206,17 +206,24 @@ export function model(options: ModelOptions = {}): Model {
         ...(origin.opId === undefined ? {} : { opId: origin.opId === 0 ? 0 : origin.opId }),
         ...(origin.ref === undefined ? {} : { ref: origin.ref }),
       })) as Origin
-      const noted = (frame: Frame, cause: string | undefined, origin: Origin | undefined, isPrivate: boolean | undefined): { readonly frame: Frame; readonly cause?: string; readonly origin?: Origin; readonly private?: true } => ({
-        frame: crossed(frame),
-        ...(cause === undefined ? {} : { cause }),
-        ...(origin === undefined ? {} : { origin: copyOrigin(origin) }),
-        ...(isPrivate === true ? { private: true as const } : {}),
-      })
+      const own = <K extends keyof Sending>(how: Sending | undefined, key: K): Sending[K] =>
+        how && Object.hasOwn(how, key) ? how[key] : undefined
+      const noted = (frame: Frame, how?: Sending): { readonly frame: Frame; readonly cause?: string; readonly origin?: Origin; readonly private?: true } => {
+        const cause = own(how, 'cause')
+        const origin = own(how, 'origin')
+        const isPrivate = own(how, 'private')
+        return {
+          frame: crossed(frame),
+          ...(cause === undefined ? {} : { cause }),
+          ...(origin === undefined ? {} : { origin: copyOrigin(origin) }),
+          ...(isPrivate === true ? { private: true as const } : {}),
+        }
+      }
       return {
         ...link,
         prepare: (frame, how) => {
           const token = link.prepare(frame, how)
-          prepared.set(token, noted(frame, how?.cause, how?.origin, how?.private))
+          prepared.set(token, noted(frame, how))
           return token
         },
         send: ((what: Frame | Prepared, how?: Sending) => {
@@ -226,7 +233,7 @@ export function model(options: ModelOptions = {}): Model {
           if ('prepared' in what) {
             one = prepared.get(what)
             prepared.delete(what)
-          } else try { one = noted(what, how?.cause, how?.origin, how?.private) } catch { /* the link's to refuse */ }
+          } else try { one = noted(what, how) } catch { /* the link's to refuse */ }
           const was = end.ended
           if ('prepared' in what) link.send(what)
           else link.send(what, how)

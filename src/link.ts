@@ -36,7 +36,7 @@ export interface Link {
    * it and whether it was marked private. One that throws stops nothing: the others are called, the frames after it
    * are taken, and what it threw goes to `thrown`. Returns what stops calling it.
    */
-  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin, isPrivate?: boolean) => void): () => void
+  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin, isPrivate?: true) => void): () => void
   /** Called with each frame as it is numbered to go out and as it is taken in, as a tap sees it. Returns what stops calling it. */
   onTraffic(seen: (traffic: Traffic) => void): () => void
   /** Called once, when the link has closed, with why. One that throws does not keep the others from being called. Returns what stops calling it. */
@@ -228,7 +228,7 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       after?.()
     }
   }
-  const hears: Array<Registered<(frame: Frame, cause?: string, origin?: Origin, isPrivate?: boolean) => void>> = []
+  const hears: Array<Registered<(frame: Frame, cause?: string, origin?: Origin, isPrivate?: true) => void>> = []
   const taps: Array<Registered<(traffic: Traffic) => void>> = []
   const ends: Array<Registered<(ending: Ending) => void>> = []
   /** Each connection the end may still say something of, by the number it was told to the end with. */
