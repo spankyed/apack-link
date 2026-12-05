@@ -93,12 +93,15 @@ await acknowledgement of already-queued frames (and peer-held frames) without po
 
 ### Proposed Design
 
-- Add `drain(): Promise<void>` on `Link` (and optionally on the peer returned by `join()`, or coordinated so held
-  frames release first):
-  - Captures a barrier watermark for all frames accepted before `drain()` was called.
-  - Resolves once every frame up to that watermark has been acknowledged (`taken >= watermark`) **or** when the link
-    ends (`onEnd`), whichever comes first — never hangs on a dead link.
-  - Purely event-driven in `core.ts` / `link.ts` (no clock or polling; obeys "a link never waits on a clock").
+- Add `drain(): Promise<boolean>` on `Link` and on `Peer` (returned by `join()`, waiting for held frames to leave the
+  peer hold after active views' `caughtUp` callbacks settle before chaining `link.drain()`):
+  - Captures a barrier watermark for all frames accepted before `drain()` was called, coalescing identical watermarks
+    in O(1) (including overtaken `shown` updates).
+  - Resolves to `true` once every frame up to that watermark has been acknowledged (`taken >= watermark`, or
+    immediately on an open idle link), or to `false` when the link ends (`onEnd`) before acknowledgement (or
+    immediately on an already-ended link) — never hangs on a dead link.
+  - Purely event-driven in `core.ts` / `link.ts` / `peer.ts` (no clock or polling; obeys "a link never waits on a
+    clock").
   - Callers needing a shutdown deadline race `drain()` against their own `Clock` / `AbortSignal` before calling
     `close()`.
 
