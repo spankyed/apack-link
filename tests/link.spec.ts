@@ -1,6 +1,6 @@
 import * as vm from 'node:vm'
 import { describe, expect, it } from 'vitest'
-import { accept, bytesOf, join, dial, json, LEAST, listen, LINK, memoryPair, port, socket, type Ending, type Frame, type Message, type Transport } from '../src/index.ts'
+import { accept, bytesOf, join, dial, json, LEAST, listen, LINK, memoryPair, port, socket, type Ending, type Frame, type Link, type Message, type Transport } from '../src/index.ts'
 import { only } from './support/only.ts'
 import { everyOrder, type Schedule } from '@apackdev/orderings'
 import { asking, desk, scheduledPair } from '../src/testing/index.ts'
@@ -1310,5 +1310,101 @@ describe('what arrives as a connection is carried', () => {
     })
     expect(b2Order).toEqual(['first', 'second'])
     expect(b2Ended).toEqual([])
+  })
+})
+
+describe('Symbol.dispose (using)', () => {
+  it('closes a dialed Link, Listener, Accepting, and accepted Link on scope exit, idempotently', async () => {
+    // Link (dial) + idempotency when already closed
+    const [left, right] = memoryPair()
+    const endedA: Ending[] = []
+    const endedB: Ending[] = []
+    const b = listen(right)
+    b.onEnd((ending) => { endedB.push(ending) })
+    {
+      using a = dial(left)
+      a.onEnd((ending) => { endedA.push(ending) })
+      a.send(tell('before dispose'))
+    }
+    await turn()
+    expect(endedA).toEqual([{ why: 'closed' }])
+    expect(endedB).toEqual([{ why: 'closed' }])
+
+    // Calling close() before scope exit and calling [Symbol.dispose]() twice never throws
+    const [l2, r2] = memoryPair()
+    listen(r2)
+    let disposedTwice = 0
+    {
+      using a2 = dial(l2)
+      a2.onEnd(() => { disposedTwice++ })
+      a2.close()
+      a2[Symbol.dispose]()
+    }
+    expect(disposedTwice).toBe(1)
+
+    // Listener (listen())
+    const endedListener: Ending[] = []
+    {
+      using listener = listen()
+      listener.onEnd((ending) => { endedListener.push(ending) })
+      listener[Symbol.dispose]()
+    }
+    expect(endedListener).toEqual([{ why: 'closed' }])
+
+    // Accepting (accept()) + Link handed to onLink (verifies Symbol.dispose survives rest destructuring)
+    const [l3, r3] = memoryPair()
+    const [l4, r4] = memoryPair()
+    const acceptedEnded: Ending[] = []
+    const clientEnded: Ending[] = []
+    const c1 = dial(l3)
+    const c2 = dial(l4)
+    c1.onEnd((ending) => { clientEnded.push(ending) })
+    c2.onEnd((ending) => { clientEnded.push(ending) })
+    let acceptedLink: Link | undefined
+    {
+      using accepting = accept<string>((link, owner) => {
+        link.onEnd((ending) => { acceptedEnded.push(ending) })
+        if (owner === 'first') acceptedLink = link
+      })
+      accepting.take(r3, 'first')
+      accepting.take(r4, 'second')
+      await turn()
+      expect(acceptedLink).toBeDefined()
+      // Dispose the first accepted Link directly via Symbol.dispose
+      acceptedLink![Symbol.dispose]()
+      acceptedLink![Symbol.dispose]()
+      expect(acceptedEnded).toEqual([{ why: 'closed' }])
+      // Scope exit disposes Accepting, closing the second session too
+    }
+    await turn()
+    expect(acceptedEnded).toEqual([{ why: 'closed' }, { why: 'closed' }])
+    expect(clientEnded).toEqual([{ why: 'closed' }, { why: 'closed' }])
+  })
+
+  it('closes an async-closing accepted transport at most once across link close and accepting dispose', async () => {
+    const [clientEnd, rawServerEnd] = memoryPair()
+    let underlyingCloses = 0
+    let pendingServerClose: (() => void) | undefined
+    const asyncServerEnd: import('../src/index.ts').Transport = {
+      send: (m) => rawServerEnd.send(m),
+      onData: (cb) => rawServerEnd.onData(cb),
+      onClose: (cb) => { pendingServerClose = cb },
+      close: () => { underlyingCloses++ },
+    }
+    let acceptedLink: Link | undefined
+    {
+      using accepting = accept<string>((link) => { acceptedLink = link })
+      const client = dial(clientEnd)
+      accepting.take(asyncServerEnd, 'owner-1')
+      await turn()
+      expect(acceptedLink).toBeDefined()
+      // Link closes relay on async-closing transport (onClose has NOT fired yet)
+      acceptedLink![Symbol.dispose]()
+      // Accepting now disposes (running shut()) before transport.onClose fires
+      accepting[Symbol.dispose]()
+      pendingServerClose?.()
+      client.close()
+    }
+    expect(underlyingCloses).toBe(1)
   })
 })

@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // What a link is carried on: something that takes a message at one end and hands it over at the other, in order,
 // until it closes. A message is text or bytes. A WebSocket is one (`socket.ts`), a message port another
 // (`port.ts`), a stream of bytes with a length before each message a third (`stream.ts`), and a pair of these in
@@ -17,6 +18,8 @@ export interface Transport {
    * closed. One closed while it is still opening never opens: what was sent waiting for it is dropped.
    */
   close(): void
+  /** Disposes this transport. Equivalent to `close()`. */
+  [Symbol.dispose]?(): void
   /** How many bytes of what was sent it has not yet written, where it can say. A link counts it against its bound. */
   waiting?(): number
   /**
@@ -32,16 +35,20 @@ export interface Transport {
  * and `back` the same for the second: a microtask unless given. A test gives them to choose the moment, or a lane
  * of a schedule each, to run every order there is.
  */
-export function memoryPair(later: (run: () => void) => void = queueMicrotask, back: (run: () => void) => void = later): [Transport, Transport] {
+export function memoryPair(later: (run: () => void) => void = queueMicrotask, back: (run: () => void) => void = later): [Transport & Disposable, Transport & Disposable] {
   const ends = [0, 1].map(() => {
     const hears: Array<(message: Message) => void> = []
     const closes = once()
     closes.add(() => { hears.length = 0 })
     return { hears, closes }
   })
-  const make = (mine: 0 | 1, cross: (run: () => void) => void): Transport => {
+  const make = (mine: 0 | 1, cross: (run: () => void) => void): Transport & Disposable => {
     const here = ends[mine]!
     const there = ends[1 - mine]!
+    const close = (): void => {
+      if (here.closes.fired) return
+      try { here.closes.fire() } finally { cross(() => there.closes.fire()) }
+    }
     return {
       send: (message) => {
         if (here.closes.fired) return
@@ -55,10 +62,8 @@ export function memoryPair(later: (run: () => void) => void = queueMicrotask, ba
       },
       onData: (heard) => { if (!here.closes.fired) here.hears.push(heard) },
       onClose: here.closes.add,
-      close: () => {
-        if (here.closes.fired) return
-        try { here.closes.fire() } finally { cross(() => there.closes.fire()) }
-      },
+      close,
+      [Symbol.dispose]: close,
     }
   }
   return [make(0, later), make(1, back)]
