@@ -131,6 +131,16 @@ interface DuplexLike {
   write(chunk: Uint8Array): unknown
   /** How much of what was written is not yet handed on. */
   readonly writableLength?: number
+  /** Whether the writable side has already ended before `send()` runs. */
+  readonly writableEnded?: boolean
+  /** Whether the readable side has already ended before `stream()` attached listeners. */
+  readonly readableEnded?: boolean
+  /** Whether the readable side was aborted (e.g. TCP RST) before `stream()` attached listeners. */
+  readonly readableAborted?: boolean
+  /** Whether the duplex has already been destroyed before `stream()` attached listeners. */
+  readonly destroyed?: boolean
+  /** Error recorded on the duplex before `stream()` attached listeners, if any. */
+  readonly errored?: unknown
   end(): unknown
   /** Lets go of the stream at once, where it can: for one that handed over something that is not a message. */
   destroy?(): unknown
@@ -179,7 +189,7 @@ interface Failure { readonly kind: string; readonly message: string }
 
 ```ts
 interface Following {
-  stop(): void
+  stop(how?: Sending): void
   /** Stops following this view. Equivalent to `stop()`. */
   [Symbol.dispose]?(): void
   /**
@@ -311,10 +321,10 @@ interface Link {
   prepare(frame: Frame, how?: Sending): Prepared
   /**
    * Called with each frame the other end sent, in the order it sent them, once each, with what caused and originated
-   * it. One that throws stops nothing: the others are called, the frames after it are taken, and what it threw goes
-   * to `thrown`. Returns what stops calling it.
+   * it and whether it was marked private. One that throws stops nothing: the others are called, the frames after it
+   * are taken, and what it threw goes to `thrown`. Returns what stops calling it.
    */
-  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin) => void): () => void
+  onFrame(heard: (frame: Frame, cause?: string, origin?: Origin, isPrivate?: true) => void): () => void
   /** Called with each frame as it is numbered to go out and as it is taken in, as a tap sees it. Returns what stops calling it. */
   onTraffic(seen: (traffic: Traffic) => void): () => void
   /** Called once, when the link has closed, with why. One that throws does not keep the others from being called. Returns what stops calling it. */
@@ -532,7 +542,7 @@ interface Port {
     heard: (update: unknown, how?: Sending) => void,
     ended: (outcome: Outcome, how?: Sending) => void,
     how?: Sending,
-  ): () => void
+  ): (how?: Sending) => void
   /** Follows a view. `shown` takes its result and each changed result after it, `over` that it has ended and why. */
   follow(
     feature: string,
@@ -647,6 +657,14 @@ interface StreamOptions {
    * says it (`most`), and a link carried on it sends nothing longer, so both ends are to be given the same.
    */
   readonly most?: number
+  /**
+   * Pre-read bytes already taken from `duplex` before `stream()` attached (for example, trailing link frame bytes
+   * read alongside a pre-link auth handshake). Copied defensively and fed through the framing parser on a microtask
+   * as soon as the first `onData` listener attaches, strictly ahead of any subsequent `duplex` `data` events — even
+   * if `duplex` has already ended, aborted, errored, or closed after delivering those bytes (when non-empty, `onClose`
+   * is deferred until `onData` attaches and drains `initialBytes`, matching `port()`).
+   */
+  readonly initialBytes?: Uint8Array
 }
 ```
 
@@ -738,10 +756,13 @@ interface Asked {
   readonly args: unknown
   readonly cause?: string
   readonly origin?: Origin
+  readonly private?: true
   heard(update: unknown, how?: Sending): void
   ended(outcome: Outcome, how?: Sending): void
   /** How many times it was told whoever asked has gone. */
   left: number
+  /** Metadata carried on the last `left` frame, if any. */
+  leftHow?: Sending
 }
 ```
 
@@ -761,7 +782,7 @@ interface Asking {
   readonly ended: Outcome[]
   /** Everything that reached the asker and what the asker did, in the order it happened. */
   readonly log: string[]
-  leave(): void
+  leave(how?: Sending): void
 }
 ```
 
@@ -787,7 +808,7 @@ desk(does?: { tell?(to: string, event: unknown, how?: Sending): void; ask?(asked
 ```ts
 interface Desk {
   readonly port: Port
-  readonly told: Array<{ to: string; event: unknown; cause?: string; origin?: Origin }>
+  readonly told: Array<{ to: string; event: unknown; cause?: string; origin?: Origin; private?: true }>
   readonly asks: Asked[]
   readonly views: Viewed[]
 }
@@ -1060,10 +1081,13 @@ interface Viewed {
   readonly args: unknown
   readonly cause?: string
   readonly origin?: Origin
+  readonly private?: true
   shown(update: unknown, how?: Sending): void
   over(failure: Failure, how?: Sending): void
   /** How many times it was stopped. */
   stopped: number
+  /** Metadata carried on the last `unfollow` frame, if any. */
+  stoppedHow?: Sending
 }
 ```
 
@@ -1082,7 +1106,7 @@ interface Watching {
   readonly shown: unknown[]
   readonly over: Failure[]
   readonly log: string[]
-  stop(): void
+  stop(how?: Sending): void
 }
 ```
 

@@ -455,6 +455,275 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     view.stop()
   })
 
+  it('preserves private on inbound Link.onFrame and join() callbacks (whole and chunked) while keeping Traffic redacted', async () => {
+    const [left, right] = memoryPair()
+    const a = dial(left, { part: 64 })
+    const b = listen(right, { part: 64 })
+    const rawOnB: Array<{ kind: string; cause?: string; origin?: unknown; isPrivate?: boolean }> = []
+    b.onFrame((frame, cause, origin, isPrivate) => {
+      rawOnB.push({ kind: frame.kind, ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), ...(isPrivate === undefined ? {} : { isPrivate }) })
+    })
+    const trafficA: Traffic[] = []
+    const trafficB: Traffic[] = []
+    a.onTraffic((t) => { trafficA.push(t) })
+    b.onTraffic((t) => { trafficB.push(t) })
+
+    const tellHows: Array<unknown> = []
+    const backend = desk({
+      tell: (_to, _event, how) => { tellHows.push(how) },
+      ask: (asked) => {
+        asked.heard('step', { cause: 'p-cause', private: true })
+        asked.ended({ ok: true, value: 'secret' }, { origin: { from: 'be', step: 2 }, private: true })
+      },
+      follow: (viewed) => {
+        viewed.shown('secret-view', { private: true })
+        viewed.over({ kind: 'done', message: 'ok' }, { cause: 'over-c', origin: { from: 'be', step: 3 }, private: true })
+      },
+    })
+    join(b, backend.port)
+    const toBackend = join(a, desk().port)
+
+    const progHow: unknown[] = []
+    const endHow: unknown[] = []
+    const shownHow: unknown[] = []
+    const overHow: unknown[] = []
+
+    toBackend.tell('svc', { secret: true }, { cause: 'c1', origin: { from: 'fe', step: 1 }, private: true })
+    toBackend.tell('svc', { big: 'x'.repeat(160) }, { private: true })
+    toBackend.tell('svc', { plain: true })
+    toBackend.ask('svc', 'SECRET', {}, (_, how) => { progHow.push(how) }, (_, how) => { endHow.push(how) }, { private: true })
+    toBackend.follow('f', 'v', {}, (_, how) => { shownHow.push(how) }, (_, how) => { overHow.push(how) }, { cause: 'f-c', private: true })
+    await turn()
+    await turn()
+
+    // Non-private frame delivers undefined for isPrivate; private frames (whole & chunked) deliver true
+    expect(rawOnB).toEqual([
+      { kind: 'tell', cause: 'c1', origin: { from: 'fe', step: 1 }, isPrivate: true },
+      { kind: 'tell', isPrivate: true },
+      { kind: 'tell' },
+      { kind: 'ask', isPrivate: true },
+      { kind: 'follow', cause: 'f-c', isPrivate: true },
+    ])
+    expect(backend.told).toEqual([
+      { to: 'svc', event: { secret: true }, cause: 'c1', origin: { from: 'fe', step: 1 }, private: true },
+      { to: 'svc', event: { big: 'x'.repeat(160) }, private: true },
+      { to: 'svc', event: { plain: true } },
+    ])
+    // Plain non-private tell delivers `undefined` (not `{}`) for `how`, and private-only omits undefined keys
+    expect(tellHows).toEqual([
+      { cause: 'c1', origin: { from: 'fe', step: 1 }, private: true },
+      { private: true },
+      undefined,
+    ])
+    expect(Object.keys(tellHows[1] as object)).toEqual(['private'])
+    expect(backend.asks[0]!.private).toBe(true)
+    expect(backend.views[0]!.private).toBe(true)
+    expect(progHow).toEqual([{ cause: 'p-cause', private: true }])
+    expect(endHow).toEqual([{ origin: { from: 'be', step: 2 }, private: true }])
+    expect(shownHow).toEqual([{ private: true }])
+    expect(overHow).toEqual([{ cause: 'over-c', origin: { from: 'be', step: 3 }, private: true }])
+
+    // Tap remains redacted for every private frame on both ends
+    const privateOut = trafficA.filter((t) => t.direction === 'out' && 'private' in t)
+    const privateIn = trafficB.filter((t) => t.direction === 'in' && 'private' in t)
+    expect(privateOut).toHaveLength(4)
+    expect(privateIn).toHaveLength(4)
+  })
+
+  it('forwards Sending metadata on Port.ask cancel (left) and Following.stop (unfollow), unheld and held, with synchronous pre-validation', async () => {
+    const [left, right] = memoryPair()
+    const a = dial(left)
+    const b = listen(right)
+    const backend = desk()
+    join(b, backend.port)
+    const sentOut: Traffic[] = []
+    a.onTraffic((t) => { if (t.direction === 'out') sentOut.push(t) })
+    const releases: Array<() => void> = []
+    const toBackend = join(a, desk({ follow: () => ({ caughtUp: (then) => { releases.push(then) } }) }).port)
+
+    // 1. Direct (unheld) cancel(how) and stop(how)
+    const ask1 = asking(toBackend, 'svc', 'WAIT', 1)
+    const view1 = watching(toBackend, 'f', 'v1', {})
+    await turn()
+    expect(backend.asks).toHaveLength(1)
+    expect(backend.views).toHaveLength(1)
+
+    // Invalid/oversized Sending on cancel/stop throws synchronously and leaves the ask/follow intact!
+    expect(() => ask1.leave({ cause: 'x'.repeat(1025) })).toThrow(RangeError)
+    expect(() => ask1.leave({ origin: { from: '' } })).toThrow(TypeError)
+    expect(() => ask1.leave({ private: 'yes' as never })).toThrow(TypeError)
+    expect(() => view1.stop({ cause: 'x'.repeat(1025) })).toThrow(RangeError)
+    expect(() => view1.stop({ origin: { from: '' } })).toThrow(TypeError)
+    expect(() => view1.stop({ private: 1 as never })).toThrow(TypeError)
+    expect(() => toBackend.tell('svc', 'x', { private: 1 as never })).toThrow(TypeError)
+    await turn()
+    expect(backend.asks[0]!.left).toBe(0)
+    expect(backend.views[0]!.stopped).toBe(0)
+
+    // Valid cancel(how) and stop(how) carry cause, origin, and private end-to-end
+    const leftMeta = { cause: 'user-cancelled', origin: { from: 'win-1', step: 7, opId: 3, ref: 'dlg' }, private: true as const }
+    const stopMeta = { cause: 'unmounted', origin: { from: 'win-1', step: 8, ref: 'pane' }, private: true as const }
+    ask1.leave(leftMeta)
+    view1.stop(stopMeta)
+    // Subsequent calls after already cancelled/stopped are safe no-ops (even with invalid metadata)
+    expect(() => ask1.leave({ cause: 'x'.repeat(2000) })).not.toThrow()
+    expect(() => view1.stop({ cause: 'x'.repeat(2000) })).not.toThrow()
+    await turn()
+    expect(backend.asks[0]!.left).toBe(1)
+    expect(backend.asks[0]!.leftHow).toEqual(leftMeta)
+    expect(backend.views[0]!.stopped).toBe(1)
+    expect(backend.views[0]!.stoppedHow).toEqual(stopMeta)
+
+    // 2. Held behind a local view's caughtUp: cancel(how) and stop(how) validate immediately and release in order
+    b.send({ kind: 'follow', id: 1, feature: 'local', view: 'hold', args: {} })
+    await turn()
+    const ask2 = asking(toBackend, 'svc', 'WAIT2', 2)
+    const view2 = watching(toBackend, 'f', 'v2', {})
+    for (const done of releases.splice(0)) done()
+    await turn()
+    expect(backend.asks).toHaveLength(2)
+    expect(backend.views).toHaveLength(2)
+    const heldLeft = { cause: 'held-cancel', origin: { from: 'win-1', step: 9 } }
+    const heldStop = { cause: 'held-stop', origin: { from: 'win-1', step: 10 } }
+    ask2.leave(heldLeft)
+    view2.stop(heldStop)
+    // Nothing reached backend yet while held
+    await turn()
+    expect(backend.asks[1]!.left).toBe(0)
+    expect(backend.views[1]!.stopped).toBe(0)
+    // Release both held rounds
+    for (const done of releases.splice(0)) done()
+    await turn()
+    expect(backend.asks[1]!.left).toBe(1)
+    expect(backend.asks[1]!.leftHow).toEqual(heldLeft)
+    expect(backend.views[1]!.stopped).toBe(1)
+    expect(backend.views[1]!.stoppedHow).toEqual(heldStop)
+    // Verify duplicate cancel/stop emitted no extra frames (4 total: 2 private + 2 held public)
+    expect(sentOut.filter((t) => 'private' in t)).toHaveLength(2)
+    expect(sentOut.filter((t) => !('private' in t) && (t.kind === 'left' || t.kind === 'unfollow'))).toHaveLength(2)
+  })
+
+  it('delivers left/unfollow how even when halt arrives re-entrantly before mine.ask/mine.follow returns', async () => {
+    const [left, right] = memoryPair()
+    const a = dial(left)
+    const b = listen(right)
+    const receivedLeftHow: unknown[] = []
+    const receivedStopHow: unknown[] = []
+    let bAskCount = 0
+    let bFollowCount = 0
+    // Trigger re-entrant left/unfollow synchronously inside mine.ask/mine.follow using a custom sync link
+    const syncFrames: Array<(frame: import('../src/index.ts').Frame, cause?: string, origin?: import('../src/index.ts').Origin, isPrivate?: true) => void> = []
+    const fakeLink: import('../src/index.ts').Link = {
+      send: () => {},
+      prepare: (frame) => ({ prepared: frame.kind, size: 1 } as import('../src/index.ts').Prepared),
+      onFrame: (h) => { syncFrames.push(h); return () => {} },
+      onTraffic: () => () => {},
+      onEnd: () => () => {},
+      close: () => {},
+      [Symbol.dispose]: () => {},
+      drain: () => Promise.resolve(true),
+      kept: () => 0,
+      waiting: () => 0,
+      awaiting: () => () => {},
+    }
+    join(fakeLink, {
+      tell: () => {},
+      ask: () => {
+        bAskCount++
+        // Re-entrantly deliver `left` before returning cancel handle
+        for (const h of syncFrames) h({ kind: 'left', id: 1 }, 'early-left', { from: 'peer', step: 1 }, true)
+        return (how) => { receivedLeftHow.push(how) }
+      },
+      follow: () => {
+        bFollowCount++
+        // Re-entrantly deliver `unfollow` before returning Following
+        for (const h of syncFrames) h({ kind: 'unfollow', id: 1 }, 'early-stop', { from: 'peer', step: 2 }, true)
+        return { stop: (how) => { receivedStopHow.push(how) } }
+      },
+    })
+    for (const h of syncFrames) h({ kind: 'ask', id: 1, to: 'x', name: 'A', args: {} })
+    for (const h of syncFrames) h({ kind: 'follow', id: 1, feature: 'f', view: 'v', args: {} })
+    expect([bAskCount, bFollowCount]).toEqual([1, 1])
+    expect(receivedLeftHow).toEqual([{ cause: 'early-left', origin: { from: 'peer', step: 1 }, private: true }])
+    expect(receivedStopHow).toEqual([{ cause: 'early-stop', origin: { from: 'peer', step: 2 }, private: true }])
+    a.close()
+    b.close()
+  })
+
+  it('forwards cancel(how) and stop(how) through trackedJoin (including caughtUp views)', async () => {
+    await everyOrder((schedule) => {
+      const resA = schedule.resource('a')
+      const resB = schedule.resource('b')
+      const [left, right] = scheduledPair(schedule, ['a', 'b'], { tracked: true, resources: [resA, resB] })
+      const backend = desk({ follow: () => ({ caughtUp: (then) => { then() } }) })
+      const a = dial(left)
+      const b = listen(right)
+      trackedJoin(b, backend.port, schedule, resB)
+      const toB = trackedJoin(a, desk().port, schedule, resA)
+      const leftHow = { cause: 'tj-left', origin: { from: 'a', step: 1 }, private: true as const }
+      const stopHow = { cause: 'tj-stop', origin: { from: 'a', step: 2 }, private: true as const }
+      const cancel = toB.ask('svc', 'Q', {}, () => {}, () => {})
+      const sub = toB.follow('f', 'v', {}, () => {}, () => {})
+      schedule.does('a',
+        ['cancel', () => { cancel(leftHow) }],
+        ['stop', () => { sub.stop(stopHow) }],
+      )
+      return () => {
+        expect(backend.asks[0]!.left).toBe(1)
+        expect(backend.asks[0]!.leftHow).toEqual(leftHow)
+        expect(backend.views[0]!.stopped).toBe(1)
+        expect(backend.views[0]!.stoppedHow).toEqual(stopHow)
+      }
+    })
+  })
+
+  it('accepts { private: false } as non-private, ignores prototype-inherited private, and preserves 0-arg halt calls', async () => {
+    const [left, right] = memoryPair()
+    const a = dial(left)
+    const b = listen(right)
+    const rawFlags: Array<boolean | undefined> = []
+    b.onFrame((_frame, _cause, _origin, isPrivate) => { rawFlags.push(isPrivate) })
+    const toldHows: Array<import('../src/index.ts').Sending | undefined> = []
+    const haltArgCounts: number[] = []
+    join(b, {
+      tell: (_to, _event, how) => { toldHows.push(how) },
+      ask: () => (...args: unknown[]) => { haltArgCounts.push(args.length) },
+      follow: () => ({ stop: (...args: unknown[]) => { haltArgCounts.push(args.length) } }),
+    })
+    const toB = join(a, desk().port)
+
+    // Explicit { private: false } is accepted and delivered without private
+    toB.tell('svc', 'explicit-false', { cause: 'c1', private: false })
+    // Prototype-inherited private: true is ignored (Object.hasOwn semantics)
+    const inherited = Object.create({ private: true }) as import('../src/index.ts').Sending
+    toB.tell('svc', 'inherited-private', inherited)
+
+    // Bare cancel / bare stop invoke gone() / following.stop() with 0 arguments
+    const cancel = toB.ask('svc', 'Q', {}, () => {}, () => {})
+    const sub = toB.follow('f', 'v', {}, () => {}, () => {})
+    await new Promise((resolve) => setImmediate(resolve))
+    cancel()
+    sub.stop()
+    await new Promise((resolve) => setImmediate(resolve))
+
+    expect(toldHows).toEqual([{ cause: 'c1' }, undefined])
+    expect(rawFlags.every((flag) => flag === undefined)).toBe(true)
+    expect(haltArgCounts).toEqual([0, 0])
+
+    // Also verify model() parity with Object.hasOwn on prototype-inherited private: true
+    const held = (await import('../src/testing/index.ts')).model()
+    const [ml, mr] = memoryPair()
+    const ma = held.end(dial(ml), 'a')
+    const mb = held.end(listen(mr), 'b')
+    ma.send({ kind: 'tell', to: 'svc', event: 'proto' }, inherited)
+    ma.send({ kind: 'tell', to: 'svc', event: 'explicit-false' }, { private: false })
+    await new Promise((resolve) => setImmediate(resolve))
+    ma.close()
+    mb.close()
+    await new Promise((resolve) => setImmediate(resolve))
+    held.check()
+  })
+
   it('stops a Following via Symbol.dispose (using), idempotently on live and closed links', async () => {
     const [left, right] = memoryPair()
     const backend = desk()

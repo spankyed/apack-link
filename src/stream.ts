@@ -12,6 +12,16 @@ export interface DuplexLike {
   write(chunk: Uint8Array): unknown
   /** How much of what was written is not yet handed on. */
   readonly writableLength?: number
+  /** Whether the writable side has already ended before `send()` runs. */
+  readonly writableEnded?: boolean
+  /** Whether the readable side has already ended before `stream()` attached listeners. */
+  readonly readableEnded?: boolean
+  /** Whether the readable side was aborted (e.g. TCP RST) before `stream()` attached listeners. */
+  readonly readableAborted?: boolean
+  /** Whether the duplex has already been destroyed before `stream()` attached listeners. */
+  readonly destroyed?: boolean
+  /** Error recorded on the duplex before `stream()` attached listeners, if any. */
+  readonly errored?: unknown
   end(): unknown
   /** Lets go of the stream at once, where it can: for one that handed over something that is not a message. */
   destroy?(): unknown
@@ -27,6 +37,14 @@ export interface StreamOptions {
    * says it (`most`), and a link carried on it sends nothing longer, so both ends are to be given the same.
    */
   readonly most?: number
+  /**
+   * Pre-read bytes already taken from `duplex` before `stream()` attached (for example, trailing link frame bytes
+   * read alongside a pre-link auth handshake). Copied defensively and fed through the framing parser on a microtask
+   * as soon as the first `onData` listener attaches, strictly ahead of any subsequent `duplex` `data` events — even
+   * if `duplex` has already ended, aborted, errored, or closed after delivering those bytes (when non-empty, `onClose`
+   * is deferred until `onData` attaches and drains `initialBytes`, matching `port()`).
+   */
+  readonly initialBytes?: Uint8Array
 }
 
 /** Before each message: one byte for what it is, then its length in four, most significant first. */
@@ -39,6 +57,9 @@ const LONGEST = 0xffff_ffff
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
+const isBytes = (value: unknown): value is Uint8Array =>
+  value instanceof Uint8Array || (ArrayBuffer.isView(value) && Object.prototype.toString.call(value) === '[object Uint8Array]')
+
 /**
  * A transport over a stream of bytes. What arrives in pieces is put together, and what arrives together is taken
  * apart. A stream that hands over something that is not a message, or one longer than `most`, closes, and the
@@ -48,10 +69,14 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
   if (options.most !== undefined && (!Number.isSafeInteger(options.most) || options.most < 1 || options.most > LONGEST)) {
     throw new RangeError(`stream most is a whole number of bytes between 1 and ${LONGEST}`)
   }
+  if (options.initialBytes !== undefined && !isBytes(options.initialBytes)) {
+    throw new TypeError('stream initialBytes is a Uint8Array')
+  }
   const most = options.most ?? MOST
   const hears: Array<(message: Message) => void> = []
   const closes = once()
-  let closing = false
+  let phase: 'waiting' | 'draining' | 'live' | 'closed' = 'waiting'
+  let endQueued = false
   type Piece = { readonly bytes: Uint8Array; next?: Piece }
   /** What has arrived and is not yet a whole message, as a linked queue of pieces; how much of the first is used; how much is left. */
   let first: Piece | undefined
@@ -60,7 +85,20 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
   let pending = 0
   /** The message being waited for, once its head is here: what it is and how long. */
   let head: { readonly kind: number; readonly length: number } | undefined
-  closes.add(() => { first = last = undefined; head = undefined; used = 0; pending = 0; hears.length = 0 })
+  closes.add(() => { phase = 'closed'; first = last = undefined; head = undefined; used = 0; pending = 0; endQueued = false; hears.length = 0 })
+
+  const enqueue = (chunk: Uint8Array): void => {
+    const piece: Piece = { bytes: chunk }
+    if (last) last = last.next = piece
+    else first = last = piece
+    pending += chunk.length
+  }
+  if (options.initialBytes && options.initialBytes.byteLength > 0) {
+    // Copy defensively into this realm so caller mutation of the buffer cannot corrupt framing.
+    const copy = new Uint8Array(options.initialBytes.byteLength)
+    copy.set(options.initialBytes)
+    enqueue(copy)
+  }
 
   const advance = (): void => {
     first = first!.next
@@ -94,15 +132,15 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
   }
   /** Closes because of what the other end handed over, and lets go of the stream beneath: nothing more of it is wanted. */
   const refuse = (): void => {
-    if (closes.fired || closing) return
-    closing = true
+    if (phase === 'closed') return
+    phase = 'closed'
     try {
       if (duplex.destroy) duplex.destroy()
       else duplex.end()
     } finally { closes.fire() }
   }
   const take = (): void => {
-    while (!closes.fired && !closing) {
+    while (phase === 'live') {
       if (!head) {
         if (pending < HEAD) return
         const bytes = pull(HEAD, false)
@@ -121,35 +159,41 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
         try { message = decoder.decode(body) } catch { refuse(); return }
       } else message = body
       for (const heard of hears) {
-        if (closes.fired || closing) break
+        if (phase !== 'live') break
         heard(message)
       }
     }
   }
+  const onEnded = (): void => {
+    if (phase === 'closed') return
+    if (phase !== 'live' && pending > 0) endQueued = true
+    else closes.fire()
+  }
   duplex.on('data', (chunk) => {
-    if (closes.fired || closing || !chunk.length) return
-    const piece: Piece = { bytes: chunk }
-    if (last) last = last.next = piece
-    else first = last = piece
-    pending += chunk.length
-    take()
+    if (phase === 'closed' || !chunk.length) return
+    enqueue(chunk)
+    if (phase === 'live') take()
   })
-  duplex.on('end', () => closes.fire())
-  duplex.on('close', () => closes.fire())
+  duplex.on('end', onEnded)
+  duplex.on('close', onEnded)
   // An error is followed by a close; it says nothing a close does not.
   duplex.on('error', () => {})
+  if (duplex.readableEnded || duplex.readableAborted || duplex.destroyed || duplex.errored != null) {
+    if (pending > 0) endQueued = true
+    else queueMicrotask(() => { if (phase !== 'closed') closes.fire() })
+  }
   const close = (): void => {
-    if (closes.fired || closing) return
-    closing = true
+    if (phase === 'closed') return
+    phase = 'closed'
     try { duplex.end() } finally { closes.fire() }
   }
   return {
     send: (message) => {
-      if (closes.fired || closing) return
+      if (phase === 'closed' || duplex.destroyed || duplex.writableEnded || duplex.errored != null) return
       const body = typeof message === 'string' ? encoder.encode(message) : message
       // Longer than the other end takes, or than a head can say: this stream cannot carry it.
       if (body.length > most) {
-        closing = true
+        phase = 'closed'
         try { duplex.end() } finally { closes.fire() }
         return
       }
@@ -159,7 +203,35 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
       out.set(body, HEAD)
       duplex.write(out)
     },
-    onData: (heard) => { if (!closes.fired && !closing) hears.push(heard) },
+    onData: (heard) => {
+      if (phase === 'closed') return
+      hears.push(heard)
+      if (phase !== 'waiting') return
+      if (pending > 0) {
+        phase = 'draining'
+        // Deliver pre-read bytes on a microtask so callers like `const link = dial(stream(duplex, { initialBytes }))`
+        // can attach `onFrame` / `join()` in the same turn before initial frames (and any queued close) fire.
+        queueMicrotask(() => {
+          if (phase !== 'draining') return
+          phase = 'live'
+          let takeError: { readonly error: unknown } | undefined
+          if (pending > 0) {
+            try { take() } catch (error) { takeError = { error } }
+          }
+          if (endQueued && phase === 'live') {
+            endQueued = false
+            if (takeError) {
+              try { closes.fire() } catch { /* preserve take error */ }
+            } else {
+              closes.fire()
+            }
+          }
+          if (takeError) throw takeError.error
+        })
+      } else {
+        phase = 'live'
+      }
+    },
     onClose: closes.add,
     most,
     waiting: () => duplex.writableLength ?? 0,

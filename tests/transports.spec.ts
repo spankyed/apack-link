@@ -219,6 +219,329 @@ describe('text that begins with U+FEFF', () => {
   })
 })
 
+describe('stream() initialBytes', () => {
+  const encodeText = (text: string): Uint8Array => {
+    const body = new TextEncoder().encode(text)
+    const out = new Uint8Array(5 + body.length)
+    out[0] = 0
+    new DataView(out.buffer).setUint32(1, body.length)
+    out.set(body, 5)
+    return out
+  }
+  const concat = (...chunks: Uint8Array[]): Uint8Array => {
+    const out = new Uint8Array(chunks.reduce((sum, c) => sum + c.length, 0))
+    let at = 0
+    for (const c of chunks) { out.set(c, at); at += c.length }
+    return out
+  }
+  const fakeDuplex = (opts: { writableEnded?: boolean; readableEnded?: boolean; readableAborted?: boolean; destroyed?: boolean; errored?: unknown } = {}) => {
+    const listeners: { data?: (chunk: Uint8Array) => void; end?: () => void; close?: () => void } = {}
+    let ended = 0
+    let destroyed = 0
+    const duplex: DuplexLike = {
+      ...(opts.writableEnded === undefined ? {} : { writableEnded: opts.writableEnded }),
+      ...(opts.readableEnded === undefined ? {} : { readableEnded: opts.readableEnded }),
+      ...(opts.readableAborted === undefined ? {} : { readableAborted: opts.readableAborted }),
+      ...(opts.destroyed === undefined ? {} : { destroyed: opts.destroyed }),
+      ...(opts.errored === undefined ? {} : { errored: opts.errored }),
+      write: () => {},
+      end: () => { ended++ },
+      destroy: () => { destroyed++ },
+      on: (event: string, listener: never) => {
+        if (event === 'data') listeners.data = listener
+        else if (event === 'end') listeners.end = listener
+        else if (event === 'close') listeners.close = listener
+      },
+    }
+    return {
+      duplex,
+      emitData: (chunk: Uint8Array) => listeners.data?.(chunk),
+      emitEnd: () => listeners.end?.(),
+      emitClose: () => listeners.close?.(),
+      counts: () => ({ ended, destroyed }),
+    }
+  }
+
+  it('rejects non-Uint8Array initialBytes and accepts empty Uint8Array', () => {
+    expect(() => stream(fakeDuplex().duplex, { initialBytes: 'not-bytes' as never })).toThrow(TypeError)
+    expect(() => stream(fakeDuplex().duplex, { initialBytes: [1, 2, 3] as never })).toThrow(TypeError)
+    expect(() => stream(fakeDuplex().duplex, { initialBytes: new Int32Array([1, 2]) as never })).toThrow(TypeError)
+
+    const { duplex, emitData, emitEnd } = fakeDuplex()
+    const t = stream(duplex, { initialBytes: new Uint8Array(0) })
+    const heard: Message[] = []
+    t.onData((m) => { heard.push(m) })
+    emitData(encodeText('after-empty'))
+    expect(heard).toEqual(['after-empty'])
+
+    // Empty initialBytes does not defer close when duplex ends before onData attaches
+    const fEmptyEnd = fakeDuplex()
+    const tEmptyEnd = stream(fEmptyEnd.duplex, { initialBytes: new Uint8Array(0) })
+    let closedEmpty = 0
+    tEmptyEnd.onClose(() => { closedEmpty++ })
+    fEmptyEnd.emitEnd()
+    expect(closedEmpty).toBe(1)
+    void emitEnd
+  })
+
+  it('delivers full, multiple, and defensively copied initialBytes strictly ahead of live data (including cross-realm)', async () => {
+    const { duplex, emitData } = fakeDuplex()
+    const buf = concat(encodeText('first'), encodeText('second'))
+    const t = stream(duplex, { initialBytes: buf })
+    // Mutating caller's buffer after stream() must not corrupt framing
+    buf.fill(0xff)
+    // Live data arriving BEFORE onData attaches is queued strictly behind initialBytes
+    emitData(encodeText('third'))
+    const heard: Message[] = []
+    const heardMirror: Message[] = []
+    t.onData((m) => { heard.push(m) })
+    t.onData((m) => { heardMirror.push(m) })
+    // Live data arriving AFTER onData attaches but BEFORE the initialBytes microtask stays strictly behind initialBytes
+    emitData(encodeText('fourth'))
+    await Promise.resolve()
+    emitData(encodeText('fifth'))
+    expect(heard).toEqual(['first', 'second', 'third', 'fourth', 'fifth'])
+    expect(heardMirror).toEqual(heard)
+
+    // Non-zero byteOffset subarray (mirrors Buffer.subarray(newlineIdx + 1) after pre-link auth handshake)
+    const frame = encodeText('after-handshake')
+    const padded = concat(new TextEncoder().encode('AUTH_OK\n'), frame, new Uint8Array([0xde, 0xad]))
+    const slice = padded.subarray(8, 8 + frame.length)
+    expect(slice.byteOffset).toBe(8)
+    const tSlice = stream(fakeDuplex().duplex, { initialBytes: slice })
+    padded.fill(0x00)
+    const sliceHeard: Message[] = []
+    tSlice.onData((m) => { sliceHeard.push(m) })
+    await Promise.resolve()
+    expect(sliceHeard).toEqual(['after-handshake'])
+
+    // Cross-realm Uint8Array works cleanly
+    const foreign = vm.runInNewContext('new Uint8Array([0, 0, 0, 0, 2, 111, 107])') as Uint8Array
+    expect(foreign instanceof Uint8Array).toBe(false)
+    const fHeard: Message[] = []
+    stream(fakeDuplex().duplex, { initialBytes: foreign }).onData((m) => { fHeard.push(m) })
+    await Promise.resolve()
+    expect(fHeard).toEqual(['ok'])
+
+    // Closing mid-initialBytes delivery stops delivering remaining frames
+    const { duplex: d2 } = fakeDuplex()
+    const t2 = stream(d2, { initialBytes: concat(encodeText('one'), encodeText('two')) })
+    const heard2: Message[] = []
+    t2.onData((m) => { heard2.push(m); t2.close() })
+    await Promise.resolve()
+    expect(heard2).toEqual(['one'])
+
+    // Closing BEFORE the initialBytes microtask runs delivers nothing
+    const { duplex: d3 } = fakeDuplex()
+    const t3 = stream(d3, { initialBytes: encodeText('dropped') })
+    const heard3: Message[] = []
+    t3.onData((m) => { heard3.push(m) })
+    t3.close()
+    await Promise.resolve()
+    expect(heard3).toEqual([])
+  })
+
+  it('reassembles a frame split across initialBytes and subsequent live data (header or body split)', async () => {
+    const full = encodeText('hello across boundary')
+    for (const splitAt of [1, 3, 5, 10]) {
+      const { duplex, emitData } = fakeDuplex()
+      const t = stream(duplex, { initialBytes: full.subarray(0, splitAt) })
+      const heard: Message[] = []
+      t.onData((m) => { heard.push(m) })
+      await Promise.resolve()
+      expect(heard).toEqual([])
+      emitData(full.subarray(splitAt))
+      expect(heard).toEqual(['hello across boundary'])
+    }
+  })
+
+  it('refuses oversized or malformed initialBytes when onData attaches', async () => {
+    // Oversized head in initialBytes
+    const over = new Uint8Array(5)
+    over[0] = 0
+    new DataView(over.buffer).setUint32(1, 20)
+    const f1 = fakeDuplex()
+    const t1 = stream(f1.duplex, { most: 10, initialBytes: over })
+    let closed1 = 0
+    t1.onClose(() => { closed1++ })
+    const heard1: Message[] = []
+    t1.onData((m) => { heard1.push(m) })
+    await Promise.resolve()
+    expect([heard1, closed1, f1.counts().destroyed]).toEqual([[], 1, 1])
+
+    // Invalid kind byte in initialBytes
+    const bad = new Uint8Array([9, 0, 0, 0, 1, 65])
+    const f2 = fakeDuplex()
+    const t2 = stream(f2.duplex, { initialBytes: bad })
+    let closed2 = 0
+    t2.onClose(() => { closed2++ })
+    t2.onData(() => {})
+    await Promise.resolve()
+    expect([closed2, f2.counts().destroyed]).toEqual([1, 1])
+  })
+
+  it('delivers initialBytes before firing onClose on an already-ended or closed-before-onData duplex, including end-to-end link handoff', async () => {
+    // 1. readableEnded: true at construction
+    const f1 = fakeDuplex({ readableEnded: true })
+    const t1 = stream(f1.duplex, { initialBytes: concat(encodeText('a'), encodeText('b')) })
+    const events1: string[] = []
+    t1.onClose(() => { events1.push('close') })
+    t1.onData((m) => { events1.push(`data:${m as string}`) })
+    await Promise.resolve()
+    expect(events1).toEqual(['data:a', 'data:b', 'close'])
+
+    // 2. destroyed: true with empty initialBytes fires onClose on microtask
+    const f2 = fakeDuplex({ destroyed: true })
+    const t2 = stream(f2.duplex, { initialBytes: new Uint8Array(0) })
+    let closed2 = 0
+    t2.onClose(() => { closed2++ })
+    expect(closed2).toBe(0)
+    await Promise.resolve()
+    expect(closed2).toBe(1)
+
+    // 3. 'end' emitted after construction but before onData attaches
+    const f3 = fakeDuplex()
+    const t3 = stream(f3.duplex, { initialBytes: encodeText('buffered') })
+    const events3: string[] = []
+    t3.onClose(() => { events3.push('close') })
+    f3.emitEnd()
+    expect(events3).toEqual([])
+    t3.onData((m) => { events3.push(`data:${m as string}`) })
+    await Promise.resolve()
+    expect(events3).toEqual(['data:buffered', 'close'])
+
+    // 4. End-to-end Link handoff: server hello + frame + goodbye arrived during pre-link handshake and socket already ended
+    const handoffBytes = concat(
+      encodeText(JSON.stringify([
+        { link: 1, session: 'server', taken: 0 },
+        { seq: 1, frame: { kind: 'tell', to: 'svc', event: 'from-handshake' } },
+        { bye: 'ended' },
+      ])),
+    )
+    const f4 = fakeDuplex({ readableEnded: true })
+    const link = dial(stream(f4.duplex, { initialBytes: handoffBytes }))
+    const heardFrames: unknown[] = []
+    const endings: Ending[] = []
+    link.onFrame((frame) => { heardFrames.push(frame) })
+    link.onEnd((ending) => { endings.push(ending) })
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(heardFrames).toEqual([{ kind: 'tell', to: 'svc', event: 'from-handshake' }])
+    expect(endings).toEqual([{ why: 'goodbye', bye: 'ended' }])
+
+    // 5. readableAborted and errored duplexes (with non-empty and empty initialBytes)
+    for (const opts of [{ readableAborted: true }, { errored: new Error('ECONNRESET') }] as const) {
+      const fa = fakeDuplex(opts)
+      const ta = stream(fa.duplex, { initialBytes: encodeText('before-rst') })
+      const evA: string[] = []
+      ta.onClose(() => { evA.push('close') })
+      ta.onData((m) => { evA.push(`data:${m as string}`) })
+      await Promise.resolve()
+      expect(evA).toEqual(['data:before-rst', 'close'])
+
+      const fb = fakeDuplex(opts)
+      const tb = stream(fb.duplex, { initialBytes: new Uint8Array(0) })
+      let closedB = 0
+      tb.onClose(() => { closedB++ })
+      await Promise.resolve()
+      expect(closedB).toBe(1)
+    }
+
+    // 6. Truncated/incomplete frame in initialBytes on an already-ended duplex delivers nothing and closes cleanly
+    const truncated = new Uint8Array([0, 0, 0, 0, 10, 65, 66])
+    const fTrunc = fakeDuplex({ readableEnded: true })
+    const tTrunc = stream(fTrunc.duplex, { initialBytes: truncated })
+    const truncEvents: string[] = []
+    tTrunc.onClose(() => { truncEvents.push('close') })
+    tTrunc.onData((m) => { truncEvents.push(`data:${m as string}`) })
+    await Promise.resolve()
+    expect(truncEvents).toEqual(['close'])
+
+    // 7. Split frame completed by live data + end arriving synchronously between onData() and the initialBytes microtask
+    const splitFull = encodeText('joined-before-end')
+    const fRace = fakeDuplex()
+    const tRace = stream(fRace.duplex, { initialBytes: splitFull.subarray(0, 4) })
+    const raceEvents: string[] = []
+    tRace.onClose(() => { raceEvents.push('close') })
+    tRace.onData((m) => { raceEvents.push(`data:${m as string}`) })
+    fRace.emitData(splitFull.subarray(4))
+    fRace.emitEnd()
+    await Promise.resolve()
+    expect(raceEvents).toEqual(['data:joined-before-end', 'close'])
+
+    // 8. send() skips duplex.write() on an already-destroyed, writableEnded, or errored duplex while initialBytes waits to drain,
+    //    but still writes on a half-closed (readableEnded only) duplex
+    for (const deadOpts of [{ destroyed: true }, { writableEnded: true }, { errored: new Error('EPIPE') }] as const) {
+      let writes = 0
+      const fDead = fakeDuplex(deadOpts)
+      const origWrite = fDead.duplex.write
+      fDead.duplex.write = (chunk: Uint8Array) => { writes++; return origWrite(chunk) }
+      const tDead = stream(fDead.duplex, { initialBytes: encodeText('tail') })
+      tDead.send('should-be-dropped')
+      expect(writes).toBe(0)
+      const evDead: string[] = []
+      tDead.onClose(() => { evDead.push('close') })
+      tDead.onData((m) => { evDead.push(`data:${m as string}`) })
+      await Promise.resolve()
+      if ('writableEnded' in deadOpts) expect(evDead).toEqual(['data:tail'])
+      else expect(evDead).toEqual(['data:tail', 'close'])
+    }
+    {
+      let writes = 0
+      const fHalf = fakeDuplex({ readableEnded: true })
+      const origWrite = fHalf.duplex.write
+      fHalf.duplex.write = (chunk: Uint8Array) => { writes++; return origWrite(chunk) }
+      const tHalf = stream(fHalf.duplex, { initialBytes: encodeText('tail') })
+      tHalf.send('half-closed-write')
+      expect(writes).toBe(1)
+    }
+
+    // 9. close() before initialBytes microtask fires cancels delivery, and two onData listeners before microtask each receive initialBytes once
+    {
+      const fCancel = fakeDuplex()
+      const tCancel = stream(fCancel.duplex, { initialBytes: encodeText('dropped-on-close') })
+      const heard: Message[] = []
+      tCancel.onData((m) => { heard.push(m) })
+      tCancel.close()
+      await Promise.resolve()
+      expect(heard).toEqual([])
+    }
+    {
+      const fTwo = fakeDuplex()
+      const tTwo = stream(fTwo.duplex, { initialBytes: encodeText('once-each') })
+      const aHeard: Message[] = []
+      const bHeard: Message[] = []
+      tTwo.onData((m) => { aHeard.push(m) })
+      tTwo.onData((m) => { bHeard.push(m) })
+      await Promise.resolve()
+      expect([aHeard, bHeard]).toEqual([['once-each'], ['once-each']])
+    }
+
+    // 10. Throwing onData listener during initialBytes drain on an already-ended duplex still fires onClose and preserves its error
+    {
+      const tasks: Array<() => void> = []
+      const origQueueMicrotask = globalThis.queueMicrotask
+      globalThis.queueMicrotask = (fn) => { tasks.push(fn) }
+      try {
+        const boom = new Error('onData boom')
+        const fThrow = fakeDuplex({ readableEnded: true })
+        const tThrow = stream(fThrow.duplex, { initialBytes: encodeText('trigger') })
+        let closed1 = 0
+        let closed2 = 0
+        tThrow.onClose(() => { closed1++; throw new Error('onClose boom') })
+        tThrow.onClose(() => { closed2++ })
+        tThrow.onData(() => { throw boom })
+        expect(tasks).toHaveLength(1)
+        let caught: unknown
+        try { tasks.shift()!() } catch (error) { caught = error }
+        expect(caught).toBe(boom)
+        expect([closed1, closed2]).toEqual([1, 1])
+      } finally {
+        globalThis.queueMicrotask = origQueueMicrotask
+      }
+    }
+  })
+})
+
 describe('transport Symbol.dispose (using)', () => {
   it('closes memoryPair, socket, port, stream, scheduledPair, and carried on scope exit, idempotently', async () => {
     // memoryPair

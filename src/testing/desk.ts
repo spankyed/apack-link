@@ -12,10 +12,13 @@ export interface Asked {
   readonly args: unknown
   readonly cause?: string
   readonly origin?: Origin
+  readonly private?: true
   heard(update: unknown, how?: Sending): void
   ended(outcome: Outcome, how?: Sending): void
   /** How many times it was told whoever asked has gone. */
   left: number
+  /** Metadata carried on the last `left` frame, if any. */
+  leftHow?: Sending
 }
 
 /** A followed view as the system running it sees it. */
@@ -25,15 +28,18 @@ export interface Viewed {
   readonly args: unknown
   readonly cause?: string
   readonly origin?: Origin
+  readonly private?: true
   shown(update: unknown, how?: Sending): void
   over(failure: Failure, how?: Sending): void
   /** How many times it was stopped. */
   stopped: number
+  /** Metadata carried on the last `unfollow` frame, if any. */
+  stoppedHow?: Sending
 }
 
 export interface Desk {
   readonly port: Port
-  readonly told: Array<{ to: string; event: unknown; cause?: string; origin?: Origin }>
+  readonly told: Array<{ to: string; event: unknown; cause?: string; origin?: Origin; private?: true }>
   readonly asks: Asked[]
   readonly views: Viewed[]
 }
@@ -49,20 +55,20 @@ export function desk(does: { tell?(to: string, event: unknown, how?: Sending): v
     views: [],
     port: {
       tell: (to, event, how) => {
-        made.told.push({ to, event, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }) })
+        made.told.push({ to, event, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), ...(how?.private === true ? { private: true as const } : {}) })
         does.tell?.(to, event, how)
       },
       ask: (to, name, args, heard, ended, how) => {
-        const asked: Asked = { to, name, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), heard, ended, left: 0 }
+        const asked: Asked = { to, name, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), ...(how?.private === true ? { private: true as const } : {}), heard, ended, left: 0 }
         made.asks.push(asked)
         does.ask?.(asked)
-        return () => { asked.left++ }
+        return (leaveHow) => { asked.left++; if (leaveHow !== undefined) asked.leftHow = leaveHow }
       },
       follow: (feature, view, args, shown, over, how) => {
-        const viewed: Viewed = { feature, view, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), shown, over, stopped: 0 }
+        const viewed: Viewed = { feature, view, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), ...(how?.private === true ? { private: true as const } : {}), shown, over, stopped: 0 }
         made.views.push(viewed)
         const more = does.follow?.(viewed)
-        const stop = (): void => { viewed.stopped++ }
+        const stop = (stopHow?: Sending): void => { viewed.stopped++; if (stopHow !== undefined) viewed.stoppedHow = stopHow }
         return { stop, [Symbol.dispose]: () => { stop() }, ...(more ?? {}) }
       },
     },
@@ -76,11 +82,11 @@ export interface Asking {
   readonly ended: Outcome[]
   /** Everything that reached the asker and what the asker did, in the order it happened. */
   readonly log: string[]
-  leave(): void
+  leave(how?: Sending): void
 }
 
 export function asking(of: Port, to: string, name: string, args: unknown, how?: Sending): Asking {
-  const made: Asking = { heard: [], ended: [], log: [], leave: () => { made.log.push('left'); gone() } }
+  const made: Asking = { heard: [], ended: [], log: [], leave: (leaveHow) => { made.log.push('left'); gone(leaveHow) } }
   const gone = of.ask(to, name, args,
     (update) => { made.heard.push(update); made.log.push('heard') },
     (outcome) => { made.ended.push(outcome); made.log.push('ended') },
@@ -93,11 +99,11 @@ export interface Watching {
   readonly shown: unknown[]
   readonly over: Failure[]
   readonly log: string[]
-  stop(): void
+  stop(how?: Sending): void
 }
 
 export function watching(of: Port, feature: string, view: string, args: unknown, how?: Sending): Watching {
-  const made: Watching = { shown: [], over: [], log: [], stop: () => { made.log.push('stopped'); following.stop() } }
+  const made: Watching = { shown: [], over: [], log: [], stop: (stopHow) => { made.log.push('stopped'); following.stop(stopHow) } }
   const following = of.follow(feature, view, args,
     (update) => { made.shown.push(update); made.log.push('shown') },
     (failure) => { made.over.push(failure); made.log.push('over') },

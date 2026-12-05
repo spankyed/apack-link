@@ -27,7 +27,7 @@ export interface Port {
     heard: (update: unknown, how?: Sending) => void,
     ended: (outcome: Outcome, how?: Sending) => void,
     how?: Sending,
-  ): () => void
+  ): (how?: Sending) => void
   /** Follows a view. `shown` takes its result and each changed result after it, `over` that it has ended and why. */
   follow(
     feature: string,
@@ -40,7 +40,7 @@ export interface Port {
 }
 
 export interface Following {
-  stop(): void
+  stop(how?: Sending): void
   /** Stops following this view. Equivalent to `stop()`. */
   [Symbol.dispose]?(): void
   /**
@@ -144,9 +144,11 @@ interface Work {
   /** For a view: its id on this link, for stall diagnostics. */
   readonly id?: Id
   /** What to call when the other has gone or let go, once the system has handed it over. */
-  halt?: () => void
+  halt?: (how?: Sending) => void
   /** The other went or let go before the system handed over what to call. */
   halted: boolean
+  /** Metadata carried on the `left`/`unfollow` that halted this work before the system returned a handle. */
+  haltedHow?: Sending
   /** For a view: what it offers to say it has caught up. */
   caughtUp?: Following['caughtUp']
   /** For a view: ends it `over` and stops it when its `caughtUp` throws or stalls, before anything held leaves. */
@@ -307,13 +309,16 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
     if (!heldLen() && !caughtUpViews.size) { emit(one); return }
     // Found to be unsendable where it was said, as when it is sent at once: what is refused is refused there.
     // It is put into text here, once, and that text is what leaves: what it holds may change after and it will not.
-    const soon = one.frame!.kind === 'answer'
+    const soon = one.frame?.kind === 'answer'
     let ready: Prepared
-    try { ready = link.prepare(one.frame!, one.how) } catch (error) {
-      if (!one.refused) throw error
-      const instead = one.refused()
-      if (instead) hand({ frame: instead })
-      return
+    if (one.ready) ready = one.ready
+    else {
+      try { ready = link.prepare(one.frame!, one.how) } catch (error) {
+        if (!one.refused) throw error
+        const instead = one.refused()
+        if (instead) hand({ frame: instead })
+        return
+      }
     }
     if (closed) return
     one.ready = ready
@@ -353,10 +358,12 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
     if (thrown) throw thrown.error
   }
 
-  const halt = (work: Work): void => {
+  const halt = (work: Work, how?: Sending): void => {
     work.halted = true
+    work.haltedHow = how
     forget(work)
-    work.halt?.()
+    if (how === undefined) work.halt?.()
+    else work.halt?.(how)
   }
 
   const answer = (id: Id, to: string, name: string, args: unknown, how: Sending | undefined): void => {
@@ -368,7 +375,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
       if (live()) { answering.delete(id); halt(work) }
       return failed(id, unsendable())
     }
-    let gone: () => void
+    let gone: (how?: Sending) => void
     try {
       gone = mine.ask(to, name, args,
         (update, send) => { if (live()) hand({ frame: { kind: 'progress', id, update }, ...(send ? { how: send } : {}), refused: spoil }) },
@@ -382,8 +389,10 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
       if (live()) { answering.delete(id); hand({ frame: failed(id, refused()) }) }
       return
     }
-    if (work.halted) gone()
-    else work.halt = gone
+    if (work.halted) {
+      if (work.haltedHow === undefined) gone()
+      else gone(work.haltedHow)
+    } else work.halt = gone
   }
 
   const run = (id: Id, feature: string, view: string, args: unknown, how: Sending | undefined): void => {
@@ -417,19 +426,30 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
       if (live()) end(refused())
       return
     }
-    if (work.halted) { following.stop(); return }
-    work.halt = () => following.stop()
+    if (work.halted) {
+      if (work.haltedHow === undefined) following.stop()
+      else following.stop(work.haltedHow)
+      return
+    }
+    work.halt = (stopHow) => {
+      if (stopHow === undefined) following.stop()
+      else following.stop(stopHow)
+    }
     if (live() && following.caughtUp) {
       work.caughtUp = following.caughtUp.bind(following)
       caughtUpViews.add(work)
     }
   }
 
-  link.onFrame((frame, cause, origin) => {
+  link.onFrame((frame, cause, origin, isPrivate) => {
     const how: Sending | undefined =
-      cause === undefined && origin === undefined
+      cause === undefined && origin === undefined && !isPrivate
         ? undefined
-        : { ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }) }
+        : {
+          ...(cause === undefined ? {} : { cause }),
+          ...(origin === undefined ? {} : { origin }),
+          ...(isPrivate ? { private: true } : {}),
+        }
     switch (frame.kind) {
       case 'tell': mine.tell(frame.to, frame.event, how); return
       case 'ask':
@@ -439,7 +459,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
         return
       case 'left': {
         const work = answering.get(frame.id)
-        if (work) { answering.delete(frame.id); halt(work) }
+        if (work) { answering.delete(frame.id); halt(work, how) }
         return
       }
       case 'progress': asked.get(frame.id)?.heard(frame.update, how); return
@@ -455,7 +475,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
         return
       case 'unfollow': {
         const work = running.get(frame.id)
-        if (work) { running.delete(frame.id); halt(work) }
+        if (work) { running.delete(frame.id); halt(work, how) }
         return
       }
       case 'shown': followed.get(frame.id)?.shown(frame.update, how); return
@@ -504,7 +524,14 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
         ...(how ? { how } : {}),
         refused: () => { if (asked.delete(id)) { settle(); ended({ ok: false, failure: unsendable() }) } return undefined },
       })
-      return () => { if (asked.delete(id)) { settle(); hand({ frame: { kind: 'left', id } }) } }
+      return (cancelHow) => {
+        if (!asked.has(id)) return
+        const ready = link.prepare({ kind: 'left', id }, cancelHow)
+        if (asked.delete(id)) {
+          settle()
+          hand({ ready })
+        }
+      }
     },
     follow: (feature, view, args, shown, over, how) => {
       if (closed) { over(disconnected()); return { stop: () => {}, [Symbol.dispose]: () => {} } }
@@ -515,7 +542,11 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
         ...(how ? { how } : {}),
         refused: () => { if (followed.delete(id)) over(unsendable()); return undefined },
       })
-      const stop = (): void => { if (followed.delete(id)) hand({ frame: { kind: 'unfollow', id } }) }
+      const stop = (stopHow?: Sending): void => {
+        if (!followed.has(id)) return
+        const ready = link.prepare({ kind: 'unfollow', id }, stopHow)
+        if (followed.delete(id)) hand({ ready })
+      }
       return { stop, [Symbol.dispose]: () => { stop() } }
     },
     drain: () => {
