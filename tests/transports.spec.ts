@@ -232,13 +232,15 @@ describe('stream() initialBytes', () => {
     for (const c of chunks) { out.set(c, at); at += c.length }
     return out
   }
-  const fakeDuplex = (opts: { readableEnded?: boolean; destroyed?: boolean } = {}) => {
+  const fakeDuplex = (opts: { readableEnded?: boolean; readableAborted?: boolean; destroyed?: boolean; errored?: unknown } = {}) => {
     const listeners: { data?: (chunk: Uint8Array) => void; end?: () => void; close?: () => void } = {}
     let ended = 0
     let destroyed = 0
     const duplex: DuplexLike = {
       ...(opts.readableEnded === undefined ? {} : { readableEnded: opts.readableEnded }),
+      ...(opts.readableAborted === undefined ? {} : { readableAborted: opts.readableAborted }),
       ...(opts.destroyed === undefined ? {} : { destroyed: opts.destroyed }),
+      ...(opts.errored === undefined ? {} : { errored: opts.errored }),
       write: () => {},
       end: () => { ended++ },
       destroy: () => { destroyed++ },
@@ -297,6 +299,18 @@ describe('stream() initialBytes', () => {
     emitData(encodeText('fifth'))
     expect(heard).toEqual(['first', 'second', 'third', 'fourth', 'fifth'])
     expect(heardMirror).toEqual(heard)
+
+    // Non-zero byteOffset subarray (mirrors Buffer.subarray(newlineIdx + 1) after pre-link auth handshake)
+    const frame = encodeText('after-handshake')
+    const padded = concat(new TextEncoder().encode('AUTH_OK\n'), frame, new Uint8Array([0xde, 0xad]))
+    const slice = padded.subarray(8, 8 + frame.length)
+    expect(slice.byteOffset).toBe(8)
+    const tSlice = stream(fakeDuplex().duplex, { initialBytes: slice })
+    padded.fill(0x00)
+    const sliceHeard: Message[] = []
+    tSlice.onData((m) => { sliceHeard.push(m) })
+    await Promise.resolve()
+    expect(sliceHeard).toEqual(['after-handshake'])
 
     // Cross-realm Uint8Array works cleanly
     const foreign = vm.runInNewContext('new Uint8Array([0, 0, 0, 0, 2, 111, 107])') as Uint8Array
@@ -410,5 +424,45 @@ describe('stream() initialBytes', () => {
     await new Promise((resolve) => setImmediate(resolve))
     expect(heardFrames).toEqual([{ kind: 'tell', to: 'svc', event: 'from-handshake' }])
     expect(endings).toEqual([{ why: 'goodbye', bye: 'ended' }])
+
+    // 5. readableAborted and errored duplexes (with non-empty and empty initialBytes)
+    for (const opts of [{ readableAborted: true }, { errored: new Error('ECONNRESET') }] as const) {
+      const fa = fakeDuplex(opts)
+      const ta = stream(fa.duplex, { initialBytes: encodeText('before-rst') })
+      const evA: string[] = []
+      ta.onClose(() => { evA.push('close') })
+      ta.onData((m) => { evA.push(`data:${m as string}`) })
+      await Promise.resolve()
+      expect(evA).toEqual(['data:before-rst', 'close'])
+
+      const fb = fakeDuplex(opts)
+      const tb = stream(fb.duplex, { initialBytes: new Uint8Array(0) })
+      let closedB = 0
+      tb.onClose(() => { closedB++ })
+      await Promise.resolve()
+      expect(closedB).toBe(1)
+    }
+
+    // 6. Truncated/incomplete frame in initialBytes on an already-ended duplex delivers nothing and closes cleanly
+    const truncated = new Uint8Array([0, 0, 0, 0, 10, 65, 66])
+    const fTrunc = fakeDuplex({ readableEnded: true })
+    const tTrunc = stream(fTrunc.duplex, { initialBytes: truncated })
+    const truncEvents: string[] = []
+    tTrunc.onClose(() => { truncEvents.push('close') })
+    tTrunc.onData((m) => { truncEvents.push(`data:${m as string}`) })
+    await Promise.resolve()
+    expect(truncEvents).toEqual(['close'])
+
+    // 7. Split frame completed by live data + end arriving synchronously between onData() and the initialBytes microtask
+    const splitFull = encodeText('joined-before-end')
+    const fRace = fakeDuplex()
+    const tRace = stream(fRace.duplex, { initialBytes: splitFull.subarray(0, 4) })
+    const raceEvents: string[] = []
+    tRace.onClose(() => { raceEvents.push('close') })
+    tRace.onData((m) => { raceEvents.push(`data:${m as string}`) })
+    fRace.emitData(splitFull.subarray(4))
+    fRace.emitEnd()
+    await Promise.resolve()
+    expect(raceEvents).toEqual(['data:joined-before-end', 'close'])
   })
 })

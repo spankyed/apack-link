@@ -13,8 +13,12 @@ export interface DuplexLike {
   readonly writableLength?: number
   /** Whether the readable side has already ended before `stream()` attached listeners. */
   readonly readableEnded?: boolean
+  /** Whether the readable side was aborted (e.g. TCP RST) before `stream()` attached listeners. */
+  readonly readableAborted?: boolean
   /** Whether the duplex has already been destroyed before `stream()` attached listeners. */
   readonly destroyed?: boolean
+  /** Error recorded on the duplex before `stream()` attached listeners, if any. */
+  readonly errored?: unknown
   end(): unknown
   /** Lets go of the stream at once, where it can: for one that handed over something that is not a message. */
   destroy?(): unknown
@@ -32,9 +36,10 @@ export interface StreamOptions {
   readonly most?: number
   /**
    * Pre-read bytes already taken from `duplex` before `stream()` attached (for example, trailing link frame bytes
-   * read alongside a pre-link auth handshake). Copied defensively and fed through the framing parser as soon as the
-   * first `onData` listener attaches, strictly ahead of any subsequent `duplex` `data` events — even if `duplex` has
-   * already ended or closed after delivering those bytes.
+   * read alongside a pre-link auth handshake). Copied defensively and fed through the framing parser on a microtask
+   * as soon as the first `onData` listener attaches, strictly ahead of any subsequent `duplex` `data` events — even
+   * if `duplex` has already ended, aborted, errored, or closed after delivering those bytes (when non-empty, `onClose`
+   * is deferred until `onData` attaches and drains `initialBytes`, matching `port()`).
    */
   readonly initialBytes?: Uint8Array
 }
@@ -170,7 +175,7 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
   duplex.on('close', onEnded)
   // An error is followed by a close; it says nothing a close does not.
   duplex.on('error', () => {})
-  if (duplex.readableEnded || duplex.destroyed) {
+  if (duplex.readableEnded || duplex.readableAborted || duplex.destroyed || duplex.errored != null) {
     if (pending > 0) endQueued = true
     else queueMicrotask(() => { if (!closes.fired && !closing) closes.fire() })
   }

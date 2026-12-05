@@ -55,17 +55,17 @@ export function desk(does: { tell?(to: string, event: unknown, how?: Sending): v
     views: [],
     port: {
       tell: (to, event, how) => {
-        made.told.push({ to, event, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), ...(how?.private ? { private: true as const } : {}) })
+        made.told.push({ to, event, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), ...(how?.private === true ? { private: true as const } : {}) })
         does.tell?.(to, event, how)
       },
       ask: (to, name, args, heard, ended, how) => {
-        const asked: Asked = { to, name, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), ...(how?.private ? { private: true as const } : {}), heard, ended, left: 0 }
+        const asked: Asked = { to, name, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), ...(how?.private === true ? { private: true as const } : {}), heard, ended, left: 0 }
         made.asks.push(asked)
         does.ask?.(asked)
         return (leaveHow) => { asked.left++; if (leaveHow !== undefined) asked.leftHow = leaveHow }
       },
       follow: (feature, view, args, shown, over, how) => {
-        const viewed: Viewed = { feature, view, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), ...(how?.private ? { private: true as const } : {}), shown, over, stopped: 0 }
+        const viewed: Viewed = { feature, view, args, ...(how?.cause === undefined ? {} : { cause: how.cause }), ...(how?.origin === undefined ? {} : { origin: how.origin }), ...(how?.private === true ? { private: true as const } : {}), shown, over, stopped: 0 }
         made.views.push(viewed)
         const more = does.follow?.(viewed)
         return { stop: (stopHow) => { viewed.stopped++; if (stopHow !== undefined) viewed.stoppedHow = stopHow }, ...(more ?? {}) }

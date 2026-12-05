@@ -114,7 +114,7 @@ export function model(options: ModelOptions = {}): Model {
   /** The last things that happened, in order, for saying what led to something: put into words only if asked for. */
   const log: Array<{ readonly who: string; readonly did: string; readonly what: unknown; readonly cause?: string; readonly origin?: Origin; readonly private?: true }> = []
   const notes = (who: string, did: string, what: unknown, cause?: string, origin?: Origin, isPrivate?: boolean): void => {
-    log.push({ who, did, what, ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), ...(isPrivate ? { private: true as const } : {}) })
+    log.push({ who, did, what, ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), ...(isPrivate === true ? { private: true as const } : {}) })
     if (log.length > 12) log.shift()
   }
   const said = (frame: unknown, cause?: string, origin?: Origin, isPrivate?: boolean): string => {
@@ -122,7 +122,7 @@ export function model(options: ModelOptions = {}): Model {
     try { text = JSON.stringify(frame) } catch { text = String((frame as { kind?: unknown }).kind) }
     if (cause !== undefined) text = `${text}, caused by ${JSON.stringify(cause)}`
     if (origin !== undefined) text = `${text}, from ${JSON.stringify(origin)}`
-    if (isPrivate) text = `${text}, private`
+    if (isPrivate === true) text = `${text}, private`
     return text
   }
   const led = (): string => `\n  after:\n    ${log.map((one) => `${one.who} ${one.did} ${said(one.what, one.cause, one.origin, one.private)}`).join('\n    ')}`
@@ -132,7 +132,7 @@ export function model(options: ModelOptions = {}): Model {
 
   const sent = (by: End, frame: Frame, cause: string | undefined, origin: Origin | undefined, isPrivate: boolean | undefined): void => {
     notes(by.name, 'sent', frame, cause, origin, isPrivate)
-    const one: Sent = { number: ++sends, frame, ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), ...(isPrivate ? { private: true as const } : {}) }
+    const one: Sent = { number: ++sends, frame, ...(cause === undefined ? {} : { cause }), ...(origin === undefined ? {} : { origin }), ...(isPrivate === true ? { private: true as const } : {}) }
     by.out.push(one)
     for (const to of ends) {
       const way = to.from.get(by)
@@ -210,7 +210,7 @@ export function model(options: ModelOptions = {}): Model {
         frame: crossed(frame),
         ...(cause === undefined ? {} : { cause }),
         ...(origin === undefined ? {} : { origin: copyOrigin(origin) }),
-        ...(isPrivate ? { private: true as const } : {}),
+        ...(isPrivate === true ? { private: true as const } : {}),
       })
       return {
         ...link,

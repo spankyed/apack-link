@@ -397,7 +397,9 @@ export function ready(set: Setup, frame: Frame, how: Sending): Ready {
     origin = readOrigin(rawOrigin)
     if (!origin) throw new TypeError('What originated a frame must be an Origin')
   }
-  const isPrivate = own(how as Record<string, unknown>, 'private') === true
+  const rawPrivate = own(how as Record<string, unknown>, 'private')
+  if (rawPrivate !== undefined && typeof rawPrivate !== 'boolean') throw new TypeError('Whether a frame is private must be a boolean')
+  const isPrivate = rawPrivate === true
   let encoded: Message
   try { encoded = set.codec.encode(valid) } catch { throw new TypeError('A frame could not be put into text') }
   const frameSize = sizeOf(encoded)

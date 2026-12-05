@@ -1,7 +1,8 @@
 // Peer hold bounds, stall recovery, caughtUp ordering and error isolation, and join invariants.
 import { describe, expect, it } from 'vitest'
+import { everyOrder } from '@apackdev/orderings'
 import { dial, join, listen, memoryPair, type Ending, type HoldStall, type Outcome, type Traffic } from '../src/index.ts'
-import { asking, desk, watching } from '../src/testing/index.ts'
+import { asking, desk, scheduledPair, trackedJoin, watching } from '../src/testing/index.ts'
 
 const turn = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve) })
 
@@ -550,8 +551,11 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     // Invalid/oversized Sending on cancel/stop throws synchronously and leaves the ask/follow intact!
     expect(() => ask1.leave({ cause: 'x'.repeat(1025) })).toThrow(RangeError)
     expect(() => ask1.leave({ origin: { from: '' } })).toThrow(TypeError)
+    expect(() => ask1.leave({ private: 'yes' as never })).toThrow(TypeError)
     expect(() => view1.stop({ cause: 'x'.repeat(1025) })).toThrow(RangeError)
     expect(() => view1.stop({ origin: { from: '' } })).toThrow(TypeError)
+    expect(() => view1.stop({ private: 1 as never })).toThrow(TypeError)
+    expect(() => toBackend.tell('svc', 'x', { private: 1 as never })).toThrow(TypeError)
     await turn()
     expect(backend.asks[0]!.left).toBe(0)
     expect(backend.views[0]!.stopped).toBe(0)
@@ -642,5 +646,32 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
     expect(receivedStopHow).toEqual([{ cause: 'early-stop', origin: { from: 'peer', step: 2 }, private: true }])
     a.close()
     b.close()
+  })
+
+  it('forwards cancel(how) and stop(how) through trackedJoin (including caughtUp views)', async () => {
+    await everyOrder((schedule) => {
+      const resA = schedule.resource('a')
+      const resB = schedule.resource('b')
+      const [left, right] = scheduledPair(schedule, ['a', 'b'], { tracked: true, resources: [resA, resB] })
+      const backend = desk({ follow: () => ({ caughtUp: (then) => { then() } }) })
+      const a = dial(left)
+      const b = listen(right)
+      trackedJoin(b, backend.port, schedule, resB)
+      const toB = trackedJoin(a, desk().port, schedule, resA)
+      const leftHow = { cause: 'tj-left', origin: { from: 'a', step: 1 }, private: true as const }
+      const stopHow = { cause: 'tj-stop', origin: { from: 'a', step: 2 }, private: true as const }
+      const cancel = toB.ask('svc', 'Q', {}, () => {}, () => {})
+      const sub = toB.follow('f', 'v', {}, () => {}, () => {})
+      schedule.does('a',
+        ['cancel', () => { cancel(leftHow) }],
+        ['stop', () => { sub.stop(stopHow) }],
+      )
+      return () => {
+        expect(backend.asks[0]!.left).toBe(1)
+        expect(backend.asks[0]!.leftHow).toEqual(leftHow)
+        expect(backend.views[0]!.stopped).toBe(1)
+        expect(backend.views[0]!.stoppedHow).toEqual(stopHow)
+      }
+    })
   })
 })
