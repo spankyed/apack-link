@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // What gives a link's ids their meaning. A link carries frames in order and knows nothing of what they are for; a
 // peer matches an ask to its answer and a followed view to what it is shown, for one system at one end.
 //
@@ -40,11 +41,31 @@ export interface Port {
 
 export interface Following {
   stop(how?: Sending): void
+  /** Stops following this view. Equivalent to `stop()`. */
+  [Symbol.dispose]?(): void
   /**
    * Calls `then` once this view has been shown everything kept before the call. `soon` says something is
    * blocked on it. Offered by a system that runs views; one reached across a link has none.
    */
   caughtUp?(then: () => void, soon: boolean): void
+}
+
+/** A remote system reached across a link: what `join` returns, with `Disposable` view subscriptions and a peer-hold-aware `drain()` barrier. */
+export interface Peer extends Port {
+  follow(
+    feature: string,
+    view: string,
+    args: unknown,
+    shown: (update: unknown, how?: Sending) => void,
+    over: (failure: Failure, how?: Sending) => void,
+    how?: Sending,
+  ): Following & Disposable
+  /**
+   * Resolves to `true` once every frame emitted through this peer before this call has left the peer hold (after
+   * active views' `caughtUp` callbacks settle) and been acknowledged by the other end of the link, or to `false`
+   * when the link ends before acknowledgement (or immediately on an already-ended link).
+   */
+  drain(): Promise<boolean>
 }
 
 /**
@@ -149,7 +170,7 @@ interface Held {
 interface Round { readonly upTo: number; readonly waiting: Set<Work> }
 
 /** Joins a system to the other end of a link: `mine` is what this system offers, and what is returned is what the other does. */
-export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
+export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
   const boundFrames = options.bound?.frames ?? HOLD_BOUND.frames
   const boundSize = options.bound?.size ?? HOLD_BOUND.size
   if (!isBound(boundFrames, 1)) throw new RangeError('bound.frames is 1 at least')
@@ -190,6 +211,19 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
   const rounds: Array<Round | undefined> = []
   let roundsHead = 0
   const roundsLen = (): number => rounds.length - roundsHead
+  /** Pending `peer.drain()` barriers waiting for held frames up to `target` to leave the hold, oldest first. */
+  const holdDrains: Array<{ readonly target: number; readonly resolve: (next: Promise<boolean> | boolean) => void } | undefined> = []
+  let holdDrainsHead = 0
+  let currentHoldDrain: { readonly target: number; readonly promise: Promise<boolean> } | undefined
+  const flushHoldDrains = (): void => {
+    while (holdDrainsHead < holdDrains.length && (closed || let_out >= holdDrains[holdDrainsHead]!.target)) {
+      const one = holdDrains[holdDrainsHead]!
+      holdDrains[holdDrainsHead++] = undefined
+      one.resolve(closed ? false : link.drain())
+    }
+    holdDrainsHead = compact(holdDrains, holdDrainsHead)
+    if (holdDrains.length === 0) currentHoldDrain = undefined
+  }
   let releasing = false
   /** Non-zero while asking a round's views or failing stalled views, so `release()` never fires ahead of `over`. */
   let deferring = 0
@@ -252,6 +286,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
           let_out++
           // Put into text when it was held, so it is not refused now.
           emit(one)
+          flushHoldDrains()
         }
       }
       heldHead = compact(held, heldHead)
@@ -468,6 +503,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
     heldBytes = 0
     rounds.length = 0
     roundsHead = 0
+    flushHoldDrains()
     each<() => void>([
       ...waiting.map((ask) => () => ask.ended({ ok: false, failure: disconnected() })),
       ...watching.map((view) => () => view.over(disconnected())),
@@ -498,7 +534,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
       }
     },
     follow: (feature, view, args, shown, over, how) => {
-      if (closed) { over(disconnected()); return { stop: () => {} } }
+      if (closed) { over(disconnected()); return { stop: () => {}, [Symbol.dispose]: () => {} } }
       const id = ++views
       followed.set(id, { shown, over })
       hand({
@@ -506,13 +542,23 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Port {
         ...(how ? { how } : {}),
         refused: () => { if (followed.delete(id)) over(unsendable()); return undefined },
       })
-      return {
-        stop: (stopHow) => {
-          if (!followed.has(id)) return
-          const ready = link.prepare({ kind: 'unfollow', id }, stopHow)
-          if (followed.delete(id)) hand({ ready })
-        },
+      const stop = (stopHow?: Sending): void => {
+        if (!followed.has(id)) return
+        const ready = link.prepare({ kind: 'unfollow', id }, stopHow)
+        if (followed.delete(id)) hand({ ready })
       }
+      return { stop, [Symbol.dispose]: () => { stop() } }
+    },
+    drain: () => {
+      if (closed) return Promise.resolve(false)
+      if (let_out >= put) return link.drain()
+      if (currentHoldDrain?.target === put) return currentHoldDrain.promise
+      const target = put
+      const promise = new Promise<boolean>((resolve) => {
+        holdDrains.push({ target, resolve })
+      })
+      currentHoldDrain = { target, promise }
+      return promise
     },
   }
 }

@@ -48,6 +48,8 @@ interface Accepting<Owner> {
    * to `take` after.
    */
   close(bye?: Bye): void
+  /** Closes every active session and open connection held by `accept`. Equivalent to `close()`. */
+  [Symbol.dispose](): void
 }
 ```
 
@@ -188,6 +190,8 @@ interface Failure { readonly kind: string; readonly message: string }
 ```ts
 interface Following {
   stop(how?: Sending): void
+  /** Stops following this view. Equivalent to `stop()`. */
+  [Symbol.dispose]?(): void
   /**
    * Calls `then` once this view has been shown everything kept before the call. `soon` says something is
    * blocked on it. Offered by a system that runs views; one reached across a link has none.
@@ -251,7 +255,7 @@ type Id = number
 Joins a system to the other end of a link: `mine` is what this system offers, and what is returned is what the other does.
 
 ```ts
-join(link: Link, mine: Port, options?: JoinOptions): Port
+join(link: Link, mine: Port, options?: JoinOptions): Peer
 ```
 
 ### `JoinOptions`
@@ -336,6 +340,16 @@ interface Link {
    * is gone for good.
    */
   close(bye?: Bye): void
+  /** Closes the link. Equivalent to `close()`. */
+  [Symbol.dispose](): void
+  /**
+   * Resolves to `true` once every frame accepted by `send` before this call has been acknowledged by the other end
+   * (or immediately on an open link with nothing kept or waiting), or to `false` when the link ends (`onEnd`) before
+   * acknowledgement (or immediately on an already-ended link). Waits on no clock: race it with your own clock or
+   * `AbortSignal` before calling `close`. Frames still held in `join()` waiting for a local view's `caughtUp` have
+   * not been passed to `send` yet; use `Peer.drain()` on the `Peer` returned by `join()` to wait for those as well.
+   */
+  drain(): Promise<boolean>
   /** How many numbers this end keeps because the other has not said it took them: a frame, or a part of one. */
   kept(): number
   /** How many frames wait to be numbered, because the other end is behind or there is no connection. */
@@ -395,7 +409,7 @@ and `back` the same for the second: a microtask unless given. A test gives them 
 of a schedule each, to run every order there is.
 
 ```ts
-memoryPair(later?: (run: () => void) => void, back?: (run: () => void) => void): [Transport, Transport]
+memoryPair(later?: (run: () => void) => void, back?: (run: () => void) => void): [Transport & Disposable, Transport & Disposable]
 ```
 
 ### `Message`
@@ -480,13 +494,36 @@ How an ask ended. A system's own outcomes pass through as they are; these are th
 type Outcome = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly failure: Failure }
 ```
 
+### `Peer`
+
+A remote system reached across a link: what `join` returns, with `Disposable` view subscriptions and a peer-hold-aware `drain()` barrier.
+
+```ts
+interface Peer extends Port {
+  follow(
+    feature: string,
+    view: string,
+    args: unknown,
+    shown: (update: unknown, how?: Sending) => void,
+    over: (failure: Failure, how?: Sending) => void,
+    how?: Sending,
+  ): Following & Disposable
+  /**
+   * Resolves to `true` once every frame emitted through this peer before this call has left the peer hold (after
+   * active views' `caughtUp` callbacks settle) and been acknowledged by the other end of the link, or to `false`
+   * when the link ends before acknowledgement (or immediately on an already-ended link).
+   */
+  drain(): Promise<boolean>
+}
+```
+
 ### `port`
 
 A transport over a message port. A port closing is not told to the other end everywhere, so closing says so
 first, as a message of its own after everything sent before it.
 
 ```ts
-port(of: MessagePortLike): Transport
+port(of: MessagePortLike): Transport & Disposable
 ```
 
 ### `Port`
@@ -584,7 +621,7 @@ Closing it while it is still opening aborts the opening, and what waited is drop
 `Uint8Array`.
 
 ```ts
-socket(ws: WebSocketLike, options?: SocketOptions): Transport
+socket(ws: WebSocketLike, options?: SocketOptions): Transport & Disposable
 ```
 
 ### `SocketOptions`
@@ -607,7 +644,7 @@ apart. A stream that hands over something that is not a message, or one longer t
 stream beneath it is let go.
 
 ```ts
-stream(duplex: DuplexLike, options?: StreamOptions): Transport
+stream(duplex: DuplexLike, options?: StreamOptions): Transport & Disposable
 ```
 
 ### `StreamOptions`
@@ -676,6 +713,8 @@ interface Transport {
    * closed. One closed while it is still opening never opens: what was sent waiting for it is dropped.
    */
   close(): void
+  /** Disposes this transport. Equivalent to `close()`. */
+  [Symbol.dispose]?(): void
   /** How many bytes of what was sent it has not yet written, where it can say. A link counts it against its bound. */
   waiting?(): number
   /**
@@ -752,7 +791,7 @@ interface Asking {
 Wraps two joined transports so that what crosses them is run in a lane of the schedule for each direction.
 
 ```ts
-carried(schedule: Schedule, pair: readonly [Transport, Transport], names?: readonly [string, string]): [Transport, Transport]
+carried(schedule: Schedule, pair: readonly [Transport, Transport], names?: readonly [string, string]): [Transport & Disposable, Transport & Disposable]
 ```
 
 ### `desk`
@@ -992,7 +1031,7 @@ Two ends in memory on a schedule: each direction is a lane of its own, so what c
 and the schedule chooses between the two, and whatever else a spec adds.
 
 ```ts
-scheduledPair(schedule: Schedule, names?: readonly [string, string], options?: ScheduledOptions): [Transport, Transport]
+scheduledPair(schedule: Schedule, names?: readonly [string, string], options?: ScheduledOptions): [Transport & Disposable, Transport & Disposable]
 ```
 
 ### `trackedJoin`
@@ -1001,7 +1040,7 @@ Joins `link` and `mine` while attributing every peer-hold, port-call, async answ
 callback mutation on this end to `resource` for wakeup-tree DPOR.
 
 ```ts
-trackedJoin(link: Link, mine: Port, schedule: Schedule, resource: Resource, options?: JoinOptions): Port
+trackedJoin(link: Link, mine: Port, schedule: Schedule, resource: Resource, options?: JoinOptions): Peer
 ```
 
 ### `trackedLater`

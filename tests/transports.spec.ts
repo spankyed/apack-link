@@ -1,7 +1,9 @@
 // Transport adapter edge cases: early message buffering, close-vs-throw resilience, cross-realm ArrayBuffer, and late onClose.
 import * as vm from 'node:vm'
 import { describe, expect, it } from 'vitest'
+import { everyOrder } from '@apackdev/orderings'
 import { dial, json, listen, memoryPair, port, socket, stream, type DuplexLike, type Ending, type Message, type MessagePortLike, type WebSocketLike } from '../src/index.ts'
+import { carried, scheduledPair } from '../src/testing/index.ts'
 
 describe('port() transport hardening', () => {
   it('defers start() until first onData and buffers messages (and close sentinel) arriving before onData', () => {
@@ -536,6 +538,151 @@ describe('stream() initialBytes', () => {
       } finally {
         globalThis.queueMicrotask = origQueueMicrotask
       }
+    }
+  })
+})
+
+describe('transport Symbol.dispose (using)', () => {
+  it('closes memoryPair, socket, port, stream, scheduledPair, and carried on scope exit, idempotently', async () => {
+    // memoryPair
+    let closedMem = 0
+    {
+      using pair0 = memoryPair()[0]
+      pair0.onClose(() => { closedMem++ })
+      pair0[Symbol.dispose]()
+    }
+    expect(closedMem).toBe(1)
+
+    // socket
+    let wsClosed = 0
+    const fakeWs = {
+      readyState: 1,
+      bufferedAmount: 0,
+      binaryType: '',
+      send: () => {},
+      close: () => { wsClosed++; fakeWs.readyState = 3 },
+      addEventListener: () => {},
+    }
+    let sockClosed = 0
+    {
+      using sock = socket(fakeWs)
+      sock.onClose(() => { sockClosed++ })
+    }
+    expect([wsClosed, sockClosed]).toEqual([1, 1])
+
+    // port
+    let portClosed = 0
+    let postedNull = 0
+    const fakePort = {
+      postMessage: (m: unknown) => { if (m === null) postedNull++ },
+      close: () => { portClosed++ },
+      addEventListener: () => {},
+    }
+    {
+      using p = port(fakePort as never)
+      p.close()
+    }
+    expect([postedNull, portClosed]).toEqual([1, 1])
+
+    // stream
+    let streamEnded = 0
+    const fakeDuplex: DuplexLike = {
+      write: () => {},
+      end: () => { streamEnded++ },
+      on: () => {},
+    }
+    {
+      using s = stream(fakeDuplex)
+      s[Symbol.dispose]()
+    }
+    expect(streamEnded).toBe(1)
+
+    // scheduledPair (untracked & tracked) and carried
+    await everyOrder((schedule) => {
+      let c1 = 0
+      let c2 = 0
+      let c3 = 0
+      {
+        using sp = scheduledPair(schedule)[0]
+        sp.onClose(() => { c1++ })
+      }
+      {
+        using spt = scheduledPair(schedule, ['x', 'y'], { tracked: true })[0]
+        spt.onClose(() => { c2++ })
+      }
+      {
+        using car = carried(schedule, memoryPair())[0]
+        car.onClose(() => { c3++ })
+      }
+      return () => {
+        expect([c1, c2, c3]).toEqual([1, 1, 1])
+      }
+    })
+
+    // carried close / Symbol.dispose is throw-idempotent when underlying real.close() throws,
+    // does not double-settle outside() if peer onClose already fired synchronously, and runs all onClose listeners
+    await everyOrder((schedule) => {
+      let realCloses = 0
+      let firstClose = 0
+      let secondClose = 0
+      const boom = new Error('boom')
+      const throwing: import('../src/index.ts').Transport = {
+        send: () => {},
+        onData: () => {},
+        onClose: () => {},
+        close: () => { realCloses++; throw boom },
+      }
+      const [left] = carried(schedule, [throwing, memoryPair()[1]])
+      left.onClose(() => { firstClose++; throw new Error('listener boom') })
+      left.onClose(() => { secondClose++ })
+      let caught: unknown
+      try { left[Symbol.dispose]() } catch (error) { caught = error }
+      expect(caught).toBe(boom)
+      // Second dispose must NOT call real.close() again
+      expect(() => left[Symbol.dispose]()).not.toThrow()
+      return () => {
+        expect([realCloses, firstClose, secondClose]).toEqual([1, 1, 1])
+      }
+    })
+
+    // Direct schedule spy verifies outside() resolver is invoked strictly once (never double-settled)
+    {
+      let peerCloseCb: (() => void) | undefined
+      let realCloses = 0
+      let localClosed = 0
+      let outsideCalls = 0
+      let outsideSettled = 0
+      const syncBoom = new Error('sync boom')
+      const spySchedule = {
+        later: (_lane: unknown, run: () => void) => { run() },
+        outside: () => {
+          outsideCalls++
+          return () => { outsideSettled++ }
+        },
+      } as unknown as import('@apackdev/orderings').Schedule
+      const peerEnd: import('../src/index.ts').Transport = {
+        send: () => {},
+        onData: () => {},
+        onClose: (cb) => { peerCloseCb = cb },
+        close: () => {},
+      }
+      const syncThrowEnd: import('../src/index.ts').Transport = {
+        send: () => {},
+        onData: () => {},
+        onClose: () => {},
+        close: () => {
+          realCloses++
+          peerCloseCb?.()
+          throw syncBoom
+        },
+      }
+      const [left] = carried(spySchedule, [syncThrowEnd, peerEnd])
+      left.onClose(() => { localClosed++ })
+      let caught: unknown
+      try { left[Symbol.dispose]() } catch (error) { caught = error }
+      expect(caught).toBe(syncBoom)
+      expect(() => left[Symbol.dispose]()).not.toThrow()
+      expect([realCloses, localClosed, outsideCalls, outsideSettled]).toEqual([1, 1, 1, 1])
     }
   })
 })

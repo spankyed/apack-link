@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // A link carried on a WebSocket: a browser's, or Node's `ws`, or anything with the parts of one they share. Neither
 // is imported. The socket is opened by whoever holds it, with whatever it needs to be let in.
 import { sizeOf } from './codec.js'
@@ -36,7 +37,7 @@ const isArrayBuffer = (value: unknown): value is ArrayBuffer =>
  * Closing it while it is still opening aborts the opening, and what waited is dropped. Bytes arrive as a
  * `Uint8Array`.
  */
-export function socket(ws: WebSocketLike, options: SocketOptions = {}): Transport {
+export function socket(ws: WebSocketLike, options: SocketOptions = {}): Transport & Disposable {
   if (options.most !== undefined && (!Number.isSafeInteger(options.most) || options.most < 1)) {
     throw new RangeError('socket most is a positive whole number of bytes')
   }
@@ -79,6 +80,11 @@ export function socket(ws: WebSocketLike, options: SocketOptions = {}): Transpor
   ws.addEventListener('error', () => {})
   ws.addEventListener('close', () => closes.fire())
   if (ws.readyState > OPEN) queueMicrotask(() => closes.fire())
+  const close = (): void => {
+    if (closes.fired || closing) return
+    closing = true
+    try { ws.close() } finally { closes.fire() }
+  }
   return {
     send: (message) => {
       if (closes.fired || closing) return
@@ -89,10 +95,7 @@ export function socket(ws: WebSocketLike, options: SocketOptions = {}): Transpor
     onClose: closes.add,
     ...(options.most === undefined ? {} : { most: options.most }),
     waiting: () => ws.bufferedAmount + waitingBytes,
-    close: () => {
-      if (closes.fired || closing) return
-      closing = true
-      try { ws.close() } finally { closes.fire() }
-    },
+    close,
+    [Symbol.dispose]: close,
   }
 }

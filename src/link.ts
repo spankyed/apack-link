@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 // One end of a link, on what it is handed: transports to be carried on, clocks to wait on, and whoever listens.
 // What an end does is `core.ts`, which sends nothing and waits on nothing. Here each thing that happens is told
 // to it (something sent, a message arriving, a connection closing, a clock running out) and what it says is to
@@ -52,6 +53,16 @@ export interface Link {
    * is gone for good.
    */
   close(bye?: Bye): void
+  /** Closes the link. Equivalent to `close()`. */
+  [Symbol.dispose](): void
+  /**
+   * Resolves to `true` once every frame accepted by `send` before this call has been acknowledged by the other end
+   * (or immediately on an open link with nothing kept or waiting), or to `false` when the link ends (`onEnd`) before
+   * acknowledgement (or immediately on an already-ended link). Waits on no clock: race it with your own clock or
+   * `AbortSignal` before calling `close`. Frames still held in `join()` waiting for a local view's `caughtUp` have
+   * not been passed to `send` yet; use `Peer.drain()` on the `Peer` returned by `join()` to wait for those as well.
+   */
+  drain(): Promise<boolean>
   /** How many numbers this end keeps because the other has not said it took them: a frame, or a part of one. */
   kept(): number
   /** How many frames wait to be numbered, because the other end is behind or there is no connection. */
@@ -236,6 +247,10 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
   let connections = 0
   /** What calls off each thing on a clock, by its number. */
   const calledOff = new Map<number, () => void>()
+  /** Pending `drain()` resolvers, by their barrier id, and the latest coalescable barrier keyed by watermark. */
+  const drains = new Map<number, (ok: boolean) => void>()
+  let drainIds = 0
+  let currentDrain: { readonly id: number; readonly target: number; readonly seq: number; readonly promise: Promise<boolean> } | undefined
   /** Tells each tap. A tap that throws is not this link's to report, and does not stop it. */
   const tap = (traffic: Traffic): void => {
     for (const entry of [...taps]) if (entry.active) try { entry.fn(traffic) } catch { /* the tap's */ }
@@ -327,6 +342,14 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
         return
       case 'ended':
         for (const entry of [...ends]) if (entry.active) try { entry.fn(effect.ending) } catch (error) { report(error) }
+        return
+      case 'drained': {
+        if (currentDrain?.id === effect.id) currentDrain = undefined
+        const resolve = drains.get(effect.id)
+        drains.delete(effect.id)
+        resolve?.(effect.ok)
+        return
+      }
     }
   }
 
@@ -391,6 +414,23 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       return register(ends, ended)
     },
     close: (bye) => { tell({ is: 'close', ...(bye ? { bye } : {}) }) },
+    [Symbol.dispose]: () => { tell({ is: 'close' }) },
+    drain: () => {
+      if (state.ending) return Promise.resolve(false)
+      const waiting = state.waiting.length - state.waitingHead
+      const kept = state.kept.length - state.keptHead
+      if (!waiting && !kept) return Promise.resolve(true)
+      const target = waiting ? state.waitingPopped + waiting : 0
+      const seq = waiting ? 0 : state.sent
+      if (currentDrain && currentDrain.target === target && currentDrain.seq === seq) return currentDrain.promise
+      const id = ++drainIds
+      const promise = new Promise<boolean>((resolve) => {
+        drains.set(id, resolve)
+        tell({ is: 'drain', id })
+      })
+      currentDrain = { id, target, seq, promise }
+      return promise
+    },
     carry,
     kept: () => state.kept.length - state.keptHead,
     awaiting: () => {
@@ -430,6 +470,8 @@ export interface Accepting<Owner> {
    * to `take` after.
    */
   close(bye?: Bye): void
+  /** Closes every active session and open connection held by `accept`. Equivalent to `close()`. */
+  [Symbol.dispose](): void
 }
 
 /**
@@ -469,12 +511,25 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
     const closes = once()
     let first = true
     let closed = false
+    let closedUnderlying = false
+    /** Closes the underlying transport at most once across relay, shut, and turnAway. */
+    const closeUnderlying = (swallow: boolean): void => {
+      if (closedUnderlying) return
+      closedUnderlying = true
+      if (!swallow) { transport.close(); return }
+      try { transport.close() } catch { /* it has gone already */ }
+    }
     // What a link is handed: the connection, with what arrived first handed over again.
-    const relay: Transport = {
+    const relayClose = (): void => {
+      if (closed) return
+      closeUnderlying(false)
+    }
+    const relay: Transport & Disposable = {
       send: (message) => transport.send(message),
       onData: (heard) => { hears.push(heard) },
       onClose: (then) => { if (closed) then(); else closes.add(then) },
-      close: () => { if (!closed) transport.close() },
+      close: relayClose,
+      [Symbol.dispose]: relayClose,
       ...(transport.waiting ? { waiting: () => transport.waiting!() } : {}),
       ...(transport.most === undefined ? {} : { most: transport.most }),
     }
@@ -487,7 +542,7 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
       if (closed) return
       closed = true
       untrack()
-      try { transport.close() } catch { /* it has gone already */ }
+      closeUnderlying(true)
     }
     const mine = open.get(owner) ?? new Set()
     open.set(owner, mine.add(shut))
@@ -502,7 +557,7 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
       if (saying !== 'nothing') {
         try { transport.send(codec.list([codec.encode({ link: LINK, session: '', taken: 0 } satisfies Hello), ...(saying === 'lost' ? [codec.encode({ lost: true } satisfies Lost)] : [])])) } catch { /* it has gone already, which says as much */ }
       }
-      try { transport.close() } catch { /* it has gone already */ }
+      closeUnderlying(true)
     }
     transport.onClose(() => {
       closed = true
@@ -570,5 +625,5 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
     closedAll = true
     for (const owner of new Set<Owner>([...sessions.keys(), ...open.keys()])) dropOwner(owner, bye)
   }
-  return { take, gone, close }
+  return { take, gone, close, [Symbol.dispose]: () => { close() } }
 }

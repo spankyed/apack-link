@@ -436,3 +436,64 @@ describe('wire origin metadata', () => {
     expect(contMetaEncodes).toBe(0)
   })
 })
+
+describe('state-space drain barriers', () => {
+  it('never resolves prematurely and never hangs across backpressure, overtaken results, drops, chunking, and close', () => {
+    // 1. Overlapping drains on a single connection with close race
+    const single = space({
+      kind: 'once',
+      kept: 1,
+      lanes: [
+        [{ does: 'send', by: 'a' }, { does: 'drain', by: 'a' }, { does: 'send', by: 'a' }, { does: 'drain', by: 'a' }],
+        [{ does: 'close', by: 'b', bye: 'ended' }],
+      ],
+    })
+    expect(single.states).toBeGreaterThan(20)
+    expect(single.rests).toBeGreaterThan(0)
+
+    // 2. Backpressure + overtaken view results + connection drop + resume
+    const results = space({
+      kind: 'opens',
+      kept: 1,
+      frames: 'results',
+      lanes: [
+        [{ does: 'send', by: 'a' }, { does: 'send', by: 'a' }, { does: 'drain', by: 'a' }, { does: 'send', by: 'a' }],
+        [{ does: 'drop' }],
+      ],
+    })
+    expect(results.states).toBeGreaterThan(50)
+    expect(results.rests).toBeGreaterThan(0)
+
+    // 3. Multi-part chunked frames + drain + drop/resume
+    const chunked = space({
+      kind: 'opens',
+      kept: 2,
+      frames: { part: 64 },
+      lanes: [
+        [{ does: 'send', by: 'a' }, { does: 'drain', by: 'a' }],
+        [{ does: 'drop' }],
+      ],
+    })
+    expect(chunked.states).toBeGreaterThan(50)
+    expect(chunked.rests).toBeGreaterThan(0)
+
+    // 4. Listener restart (session lost) while drain is pending
+    const restarted = space({
+      kind: 'opens',
+      lanes: [
+        [{ does: 'send', by: 'a' }, { does: 'drain', by: 'a' }],
+        [{ does: 'restart' }],
+      ],
+    })
+    expect(restarted.states).toBeGreaterThan(10)
+    expect(restarted.rests).toBeGreaterThan(0)
+  })
+
+  it('resolves direct core drain events immediately to ok: true when idle and ok: false when ended', () => {
+    const step = core(setup({ role: 'dials', connections: 'one', session: 'a' }))
+    const state = start()
+    expect(step(state, { is: 'drain', id: 1 })).toEqual([{ do: 'drained', id: 1, ok: true }])
+    step(state, { is: 'close' })
+    expect(step(state, { is: 'drain', id: 2 })).toEqual([{ do: 'drained', id: 2, ok: false }])
+  })
+})

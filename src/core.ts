@@ -476,6 +476,11 @@ export interface State {
   waiting: Ready[]
   waitingHead: number
   waitingSize: number
+  /** Pending `drain()` barriers in FIFO order from `drainsHead`: `[drainsHead..pinHead-1]` await `released >= seq`, `[pinHead..length-1]` await `waitingPopped >= target` to pin `seq`. */
+  drains: Array<{ readonly id: number; readonly target: number; seq: number }>
+  drainsHead: number
+  pinHead: number
+  waitingPopped: number
   /** For each view with a result waiting, that result: a later one takes its place. */
   showing: Map<number, Ready>
   /** The parts of a frame arriving in parts, so far, and how many bytes they were as they crossed. */
@@ -506,7 +511,7 @@ export interface State {
 
 /** What an end holds before anything has happened. */
 export function start(): State {
-  return { sent: 0, heard: 0, released: 0, kept: [], keptHead: 0, keptSize: 0, waiting: [], waitingHead: 0, waitingSize: 0, showing: new Map(), failed: 0, owed: 0, asked: 0, tapped: false, timers: 0, taking: [] }
+  return { sent: 0, heard: 0, released: 0, kept: [], keptHead: 0, keptSize: 0, waiting: [], waitingHead: 0, waitingSize: 0, drains: [], drainsHead: 0, pinHead: 0, waitingPopped: 0, showing: new Map(), failed: 0, owed: 0, asked: 0, tapped: false, timers: 0, taking: [] }
 }
 
 /**
@@ -542,6 +547,8 @@ export type Event =
   /** Somebody is to be told of frames crossing, and nobody is any longer. */
   | { readonly is: 'tapped' }
   | { readonly is: 'untapped' }
+  /** Wait until every frame accepted so far has been acknowledged by the other end, or the link ends. */
+  | { readonly is: 'drain'; readonly id: number }
 
 /** One thing to be done about what happened. */
 export type Effect =
@@ -570,6 +577,8 @@ export type Effect =
   | { readonly do: 'report'; readonly error: unknown }
   /** Say the link has closed, and why. */
   | { readonly do: 'ended'; readonly ending: Ending }
+  /** Resolve a pending `drain()` barrier: `ok` is `true` if acknowledged, `false` if the link ended before ack. */
+  | { readonly do: 'drained'; readonly id: number; readonly ok: boolean }
 
 /** Why a first thing said on a connection does not fit an end as it stands. */
 type Unfit =
@@ -696,6 +705,11 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     s.waiting = []
     s.waitingHead = 0
     s.waitingSize = 0
+    const pendingDrains = s.drains.slice(s.drainsHead)
+    s.drains = []
+    s.drainsHead = 0
+    s.pinHead = 0
+    s.waitingPopped = 0
     s.showing.clear()
     delete s.parting
     const was = s.now
@@ -704,6 +718,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     delete s.pending
     if (waited) out.push({ do: 'close', on: waited.id, thrown: 'reported' })
     if (was) out.push({ do: 'close', on: was.id, thrown: 'reported' })
+    for (const one of pendingDrains) out.push({ do: 'drained', id: one.id, ok: false })
     out.push({ do: 'ended', ending: why })
   }
   /** Stops watching a quiet connection once this end is owed nothing. */
@@ -729,6 +744,19 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     } else if (s.keptHead >= COMPACT_AT && s.keptHead * 2 >= s.kept.length) {
       s.kept = s.kept.slice(s.keptHead)
       s.keptHead = 0
+    }
+    while (s.drainsHead < s.pinHead && s.released >= s.drains[s.drainsHead]!.seq) {
+      out.push({ do: 'drained', id: s.drains[s.drainsHead]!.id, ok: true })
+      s.drains[s.drainsHead++] = undefined as never
+    }
+    if (s.drainsHead === s.drains.length) {
+      s.drains = []
+      s.drainsHead = 0
+      s.pinHead = 0
+    } else if (s.drainsHead >= COMPACT_AT && s.drainsHead * 2 >= s.drains.length) {
+      s.drains = s.drains.slice(s.drainsHead)
+      s.pinHead -= s.drainsHead
+      s.drainsHead = 0
     }
     return true
   }
@@ -855,13 +883,17 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     s.watching = { timer: after(set.window! - half, 'there'), on, asked: true }
   }
   /** Numbers what waits, oldest first, for as long as `keep()` holds. Drains in O(1) amortized per frame. */
-  const drain = (keep: () => boolean): void => {
+  const drainWaiting = (keep: () => boolean): void => {
     while (s.waitingHead < s.waiting.length && keep()) {
       const one = s.waiting[s.waitingHead]!
       s.waiting[s.waitingHead++] = undefined as never
       s.waitingSize -= one.size
       if (one.view !== undefined && s.showing.get(one.view) === one) s.showing.delete(one.view)
       number(one)
+      s.waitingPopped++
+      while (s.pinHead < s.drains.length && s.drains[s.pinHead]!.target <= s.waitingPopped) {
+        s.drains[s.pinHead++]!.seq = s.sent
+      }
     }
     if (s.waitingHead === s.waiting.length) {
       s.waiting = []
@@ -872,7 +904,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     }
   }
   /** Numbers what waits, oldest first, for as long as there is room. */
-  const pump = (allowProbe = false): void => { drain(() => !s.ending && roomy(allowProbe)) }
+  const pump = (allowProbe = false): void => { drainWaiting(() => !s.ending && roomy(allowProbe)) }
 
   /**
    * What the first thing said on a connection is, to this end as it stands: a hello that fits, or why not. What
@@ -1162,7 +1194,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       delete on.here
       // An end that has met nobody has numbered nothing: what it numbers now arrives once or not at all, since
       // it sends nothing again.
-      if (on.live || s.theirs === undefined) drain(() => true)
+      if (on.live || s.theirs === undefined) drainWaiting(() => true)
       if (bye) put(on, word({ bye }))
       flush(on)
     }
@@ -1238,6 +1270,17 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       case 'settled': s.owed--; unwatch(); break
       case 'tapped': s.tapped = true; break
       case 'untapped': s.tapped = false; if (s.parting) delete s.parting.size; break
+      case 'drain': {
+        const waiting = waitingLen()
+        if (s.ending) out.push({ do: 'drained', id: event.id, ok: false })
+        else if (!waiting && !keptLen()) out.push({ do: 'drained', id: event.id, ok: true })
+        else if (waiting) s.drains.push({ id: event.id, target: s.waitingPopped + waiting, seq: 0 })
+        else {
+          s.drains.push({ id: event.id, target: 0, seq: s.sent })
+          s.pinHead = s.drains.length
+        }
+        break
+      }
     }
     // Nothing is held between steps but what was handed in: not the end, the message, or what was asked for.
     const asked = out
