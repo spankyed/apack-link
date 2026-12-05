@@ -575,8 +575,8 @@ export type Effect =
   | { readonly do: 'report'; readonly error: unknown }
   /** Say the link has closed, and why. */
   | { readonly do: 'ended'; readonly ending: Ending }
-  /** Resolve a pending `drain()` barrier: every frame up to its watermark was acknowledged, or the link ended. */
-  | { readonly do: 'drained'; readonly id: number }
+  /** Resolve a pending `drain()` barrier: `ok` is `true` if acknowledged, `false` if the link ended before ack. */
+  | { readonly do: 'drained'; readonly id: number; readonly ok: boolean }
 
 /** Why a first thing said on a connection does not fit an end as it stands. */
 type Unfit =
@@ -716,7 +716,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
     delete s.pending
     if (waited) out.push({ do: 'close', on: waited.id, thrown: 'reported' })
     if (was) out.push({ do: 'close', on: was.id, thrown: 'reported' })
-    for (const one of pendingDrains) out.push({ do: 'drained', id: one.id })
+    for (const one of pendingDrains) out.push({ do: 'drained', id: one.id, ok: false })
     out.push({ do: 'ended', ending: why })
   }
   /** Stops watching a quiet connection once this end is owed nothing. */
@@ -744,7 +744,7 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       s.keptHead = 0
     }
     while (s.drainsHead < s.pinHead && s.released >= s.drains[s.drainsHead]!.seq) {
-      out.push({ do: 'drained', id: s.drains[s.drainsHead]!.id })
+      out.push({ do: 'drained', id: s.drains[s.drainsHead]!.id, ok: true })
       s.drains[s.drainsHead++] = undefined as never
     }
     if (s.drainsHead === s.drains.length) {
@@ -888,12 +888,9 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       s.waitingSize -= one.size
       if (one.view !== undefined && s.showing.get(one.view) === one) s.showing.delete(one.view)
       number(one)
-      if (s.pinHead < s.drains.length) {
-        s.waitingPopped++
-        while (s.pinHead < s.drains.length && s.drains[s.pinHead]!.target <= s.waitingPopped) {
-          s.drains[s.pinHead++]!.seq = s.sent
-        }
-        if (s.pinHead === s.drains.length) s.waitingPopped = 0
+      s.waitingPopped++
+      while (s.pinHead < s.drains.length && s.drains[s.pinHead]!.target <= s.waitingPopped) {
+        s.drains[s.pinHead++]!.seq = s.sent
       }
     }
     if (s.waitingHead === s.waiting.length) {
@@ -1272,7 +1269,8 @@ export function core(set: Setup): (state: State, event: Event) => Effect[] {
       case 'untapped': s.tapped = false; if (s.parting) delete s.parting.size; break
       case 'drain': {
         const waiting = waitingLen()
-        if (s.ending || (!waiting && !keptLen())) out.push({ do: 'drained', id: event.id })
+        if (s.ending) out.push({ do: 'drained', id: event.id, ok: false })
+        else if (!waiting && !keptLen()) out.push({ do: 'drained', id: event.id, ok: true })
         else if (waiting) s.drains.push({ id: event.id, target: s.waitingPopped + waiting, seq: 0 })
         else {
           s.drains.push({ id: event.id, target: 0, seq: s.sent })

@@ -188,9 +188,14 @@ export function space(script: Script): { readonly states: number; readonly rests
         const index = end.draining.findIndex((one) => one.id === effect.id)
         if (index < 0) fail(`${end.session} resolved unknown or duplicate drain ${effect.id}`)
         const [one] = end.draining.splice(index, 1)
-        if (!end.state.ending && one!.sent > 0) {
-          const peer = world.ends.find((other, otherAt) => otherAt !== at && other.from === at)
-          if (!peer || peer.got < one!.sent) fail(`${end.session} resolved drain ${effect.id} after ${one!.sent} sent, but peer only got ${peer?.got ?? 0}`)
+        if (effect.ok) {
+          if (end.state.ending) fail(`${end.session} resolved drain ${effect.id} as ok=true after ending`)
+          if (one!.sent > 0) {
+            const peer = world.ends.find((other, otherAt) => otherAt !== at && other.from === at)
+            if (!peer || peer.got < one!.sent) fail(`${end.session} resolved drain ${effect.id} after ${one!.sent} sent, but peer only got ${peer?.got ?? 0}`)
+          }
+        } else if (!end.state.ending) {
+          fail(`${end.session} resolved drain ${effect.id} as ok=false while still open`)
         }
         return
       }
@@ -218,9 +223,6 @@ export function space(script: Script): { readonly states: number; readonly rests
     if (state.waitingSize !== waiting.reduce((sum, one) => sum + one.size, 0)) fail(`${end.session} counts ${state.waitingSize} bytes waiting, and has another number wait`)
     if (state.drainsHead < 0 || state.pinHead < state.drainsHead || state.pinHead > state.drains.length) {
       fail(`${end.session} has invalid drain heads drainsHead=${state.drainsHead} pinHead=${state.pinHead} len=${state.drains.length}`)
-    }
-    if (state.pinHead === state.drains.length && state.waitingPopped !== 0) {
-      fail(`${end.session} has stale waitingPopped=${state.waitingPopped} with no unpinned drains`)
     }
     const activeDrains = state.drains.slice(state.drainsHead)
     if (activeDrains.length !== end.draining.length) fail(`${end.session} holds ${activeDrains.length} core drains but ${end.draining.length} pending drains`)

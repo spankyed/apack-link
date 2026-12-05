@@ -327,12 +327,13 @@ interface Link {
    */
   close(bye?: Bye): void
   /**
-   * Resolves once every frame accepted by `send` before this call has been acknowledged by the other end, or when
-   * the link ends (`onEnd`), whichever comes first. Resolves immediately on an already-closed link or when nothing
-   * is kept or waiting. Waits on no clock: race it with your own clock or `AbortSignal` before calling `close`.
-   * Frames still held in `join()` waiting for a local view's `caughtUp` have not been passed to `send` yet.
+   * Resolves to `true` once every frame accepted by `send` before this call has been acknowledged by the other end
+   * (or immediately on an open link with nothing kept or waiting), or to `false` when the link ends (`onEnd`) before
+   * acknowledgement (or immediately on an already-ended link). Waits on no clock: race it with your own clock or
+   * `AbortSignal` before calling `close`. Frames still held in `join()` waiting for a local view's `caughtUp` have
+   * not been passed to `send` yet; use `Peer.drain()` on the `Peer` returned by `join()` to wait for those as well.
    */
-  drain(): Promise<void>
+  drain(): Promise<boolean>
   /** How many numbers this end keeps because the other has not said it took them: a frame, or a part of one. */
   kept(): number
   /** How many frames wait to be numbered, because the other end is behind or there is no connection. */
@@ -484,11 +485,11 @@ A remote system reached across a link: what `join` returns, with a peer-hold-awa
 ```ts
 interface Peer extends Port {
   /**
-   * Resolves once every frame emitted through this peer before this call has left the peer hold (after active
-   * views' `caughtUp` callbacks settle) and been acknowledged by the other end of the link, or when the link
-   * ends, whichever comes first.
+   * Resolves to `true` once every frame emitted through this peer before this call has left the peer hold (after
+   * active views' `caughtUp` callbacks settle) and been acknowledged by the other end of the link, or to `false`
+   * when the link ends before acknowledgement (or immediately on an already-ended link).
    */
-  drain(): Promise<void>
+  drain(): Promise<boolean>
 }
 ```
 

@@ -22,7 +22,7 @@ const puppet = (refuses: (frame: Frame) => boolean = () => false) => {
       onTraffic: () => () => {},
       onEnd: (ended) => { ends.push(ended); return () => {} },
       close: (bye) => { closed.push(bye) },
-      drain: () => Promise.resolve(),
+      drain: () => Promise.resolve(true),
       kept: () => 0,
       waiting: () => 0,
       awaiting: () => () => {},

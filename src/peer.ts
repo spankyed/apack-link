@@ -50,11 +50,11 @@ export interface Following {
 /** A remote system reached across a link: what `join` returns, with a peer-hold-aware `drain()` barrier. */
 export interface Peer extends Port {
   /**
-   * Resolves once every frame emitted through this peer before this call has left the peer hold (after active
-   * views' `caughtUp` callbacks settle) and been acknowledged by the other end of the link, or when the link
-   * ends, whichever comes first.
+   * Resolves to `true` once every frame emitted through this peer before this call has left the peer hold (after
+   * active views' `caughtUp` callbacks settle) and been acknowledged by the other end of the link, or to `false`
+   * when the link ends before acknowledgement (or immediately on an already-ended link).
    */
-  drain(): Promise<void>
+  drain(): Promise<boolean>
 }
 
 /**
@@ -199,15 +199,17 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
   let roundsHead = 0
   const roundsLen = (): number => rounds.length - roundsHead
   /** Pending `peer.drain()` barriers waiting for held frames up to `target` to leave the hold, oldest first. */
-  const holdDrains: Array<{ readonly target: number; readonly resolve: (next: Promise<void> | void) => void } | undefined> = []
+  const holdDrains: Array<{ readonly target: number; readonly resolve: (next: Promise<boolean> | boolean) => void } | undefined> = []
   let holdDrainsHead = 0
+  let currentHoldDrain: { readonly target: number; readonly promise: Promise<boolean> } | undefined
   const flushHoldDrains = (): void => {
     while (holdDrainsHead < holdDrains.length && (closed || let_out >= holdDrains[holdDrainsHead]!.target)) {
       const one = holdDrains[holdDrainsHead]!
       holdDrains[holdDrainsHead++] = undefined
-      one.resolve(closed ? undefined : link.drain())
+      one.resolve(closed ? false : link.drain())
     }
     holdDrainsHead = compact(holdDrains, holdDrainsHead)
+    if (holdDrains.length === 0) currentHoldDrain = undefined
   }
   let releasing = false
   /** Non-zero while asking a round's views or failing stalled views, so `release()` never fires ahead of `over`. */
@@ -505,12 +507,15 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
       return { stop: () => { if (followed.delete(id)) hand({ frame: { kind: 'unfollow', id } }) } }
     },
     drain: () => {
-      if (closed) return Promise.resolve()
+      if (closed) return Promise.resolve(false)
       if (let_out >= put) return link.drain()
+      if (currentHoldDrain?.target === put) return currentHoldDrain.promise
       const target = put
-      return new Promise<void>((resolve) => {
+      const promise = new Promise<boolean>((resolve) => {
         holdDrains.push({ target, resolve })
       })
+      currentHoldDrain = { target, promise }
+      return promise
     },
   }
 }

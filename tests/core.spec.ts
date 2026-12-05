@@ -488,4 +488,12 @@ describe('state-space drain barriers', () => {
     expect(restarted.states).toBeGreaterThan(10)
     expect(restarted.rests).toBeGreaterThan(0)
   })
+
+  it('resolves direct core drain events immediately to ok: true when idle and ok: false when ended', () => {
+    const step = core(setup({ role: 'dials', connections: 'one', session: 'a' }))
+    const state = start()
+    expect(step(state, { is: 'drain', id: 1 })).toEqual([{ do: 'drained', id: 1, ok: true }])
+    step(state, { is: 'close' })
+    expect(step(state, { is: 'drain', id: 2 })).toEqual([{ do: 'drained', id: 2, ok: false }])
+  })
 })

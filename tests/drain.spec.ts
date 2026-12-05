@@ -13,7 +13,7 @@ const wire = (...said: unknown[]): string => JSON.stringify(said)
 const HELLO = { link: 1, session: 'bare', taken: 0 }
 
 /** Probes whether a promise is already settled after flushing microtasks. */
-const settled = async (promise: Promise<void>): Promise<boolean> => {
+const settled = async (promise: Promise<unknown>): Promise<boolean> => {
   let done = false
   void promise.then(() => { done = true })
   await Promise.resolve()
@@ -22,17 +22,17 @@ const settled = async (promise: Promise<void>): Promise<boolean> => {
 }
 
 describe('Link.drain()', () => {
-  it('resolves immediately on an empty/idle link and on an already-closed link', async () => {
+  it('resolves immediately to true on an open idle link and false on an already-closed link', async () => {
     const [left, right] = memoryPair()
     const a = dial(left)
     const b = listen(right)
-    expect(await settled(a.drain())).toBe(true)
-    expect(await settled(b.drain())).toBe(true)
+    expect(await a.drain()).toBe(true)
+    expect(await b.drain()).toBe(true)
 
     a.close()
     await turn()
-    expect(await settled(a.drain())).toBe(true)
-    expect(await settled(b.drain())).toBe(true)
+    expect(await a.drain()).toBe(false)
+    expect(await b.drain()).toBe(false)
   })
 
   it('resolves only after frames up to its watermark are acknowledged, without being delayed by later frames', async () => {
@@ -52,17 +52,18 @@ describe('Link.drain()', () => {
     expect(await settled(d1)).toBe(false)
     expect(await settled(d2)).toBe(false)
 
-    // Acking seq 1 resolves d1 immediately, while d2 stays pending
+    // Acking seq 1 resolves d1 to true immediately, while d2 stays pending
     bare.send(wire({ taken: 1 }))
     await turn()
     expect(await settled(d1)).toBe(true)
+    expect(await d1).toBe(true)
     expect(await settled(d2)).toBe(false)
 
-    // Acking seq 2 resolves d2, and a subsequent idle drain resolves immediately
+    // Acking seq 2 resolves d2 to true, and a subsequent idle drain resolves immediately to true
     bare.send(wire({ taken: 2 }))
     await turn()
-    expect(await settled(d2)).toBe(true)
-    expect(await settled(a.drain())).toBe(true)
+    expect(await d2).toBe(true)
+    expect(await a.drain()).toBe(true)
   })
 
   it('captures distinct watermarks for overlapping drains inside waiting under backpressure', async () => {
@@ -87,10 +88,13 @@ describe('Link.drain()', () => {
     expect([a.kept(), a.waiting()]).toEqual([1, 3])
     expect([await settled(d1), await settled(d2), await settled(d3)]).toEqual([false, false, false])
 
-    // Ack seq 1 -> resolves d1, pumps f2 as seq 2 (pins d2.seq = 2)
+    // Ack seq 1 -> resolves d1, pumps f2 as seq 2 (pins d2.seq = 2; waitingPopped = 1, waiting = 2)
     bare.send(wire({ taken: 1 }))
     await turn()
     expect([await settled(d1), await settled(d2), await settled(d3)]).toEqual([true, false, false])
+    // A new frame entering waiting after a pop (waitingPopped = 1, waiting = 3 -> target = 4) must NOT alias earlier barriers!
+    const d4 = a.drain()
+    expect(d4).not.toBe(d3)
 
     // Ack seq 2 -> resolves d2, pumps f3 as seq 3 (pins d3.seq = 3)
     bare.send(wire({ taken: 2 }))
@@ -101,10 +105,12 @@ describe('Link.drain()', () => {
     bare.send(wire({ taken: 3 }))
     await turn()
     expect(await settled(d3)).toBe(true)
+    expect(await settled(d4)).toBe(false)
     expect(a.kept()).toBe(1)
 
     bare.send(wire({ taken: 4 }))
     await turn()
+    expect(await d4).toBe(true)
     expect(a.kept()).toBe(0)
   })
 
@@ -149,11 +155,14 @@ describe('Link.drain()', () => {
     // shown(1, 'v1') goes to waiting (slot 0)
     a.send(shown(1, 'v1'))
     const dShown = a.drain()
-    // shown(1, 'v2') overtakes slot 0 in place (waiting length stays 1)
+    // shown(1, 'v2') overtakes slot 0 in place (waiting length stays 1) -> drain() coalesces to the exact same barrier!
     a.send(shown(1, 'v2'))
+    const dShownOvertaken = a.drain()
+    expect(dShownOvertaken).toBe(dShown)
     // Large tell goes to waiting (slot 1), will split into multiple parts
     a.send(tell('x'.repeat(180)))
     const dChunked = a.drain()
+    expect(dChunked).not.toBe(dShown)
     await turn()
 
     expect([a.kept(), a.waiting()]).toEqual([1, 2])
@@ -266,7 +275,7 @@ describe('Link.drain()', () => {
     srv.close()
   })
 
-  it('resolves when the link ends mid-drain for close, disconnect, protocol error, overrun, or quiet timeout', async () => {
+  it('resolves to false when the link ends mid-drain for close, disconnect, protocol error, overrun, or quiet timeout', async () => {
     // 1. close()
     {
       const [left] = memoryPair()
@@ -275,7 +284,7 @@ describe('Link.drain()', () => {
       const d = a.drain()
       expect(await settled(d)).toBe(false)
       a.close('ended')
-      expect(await settled(d)).toBe(true)
+      expect(await d).toBe(false)
     }
 
     // 2. disconnect on non-reopening link
@@ -287,7 +296,7 @@ describe('Link.drain()', () => {
       expect(await settled(d)).toBe(false)
       right.close()
       await turn()
-      expect(await settled(d)).toBe(true)
+      expect(await d).toBe(false)
     }
 
     // 3. protocol error (not a frame)
@@ -303,7 +312,7 @@ describe('Link.drain()', () => {
       bare.send('not-json')
       await turn()
       expect(ended[0]?.why).toBe('not a frame')
-      expect(await settled(d)).toBe(true)
+      expect(await d).toBe(false)
     }
 
     // 4. overrun
@@ -318,7 +327,7 @@ describe('Link.drain()', () => {
       expect(await settled(d)).toBe(false)
       a.send(tell(3))
       expect(ended[0]?.why).toBe('overrun')
-      expect(await settled(d)).toBe(true)
+      expect(await d).toBe(false)
     }
 
     // 5. there (quiet connection) timeout on single-connection link
@@ -334,13 +343,13 @@ describe('Link.drain()', () => {
       const d = a.drain()
       await turn()
       expect(await settled(d)).toBe(false)
-      // Half window -> sends `there`, full window -> closes connection -> ends link -> resolves drain
+      // Half window -> sends `there`, full window -> closes connection -> ends link -> resolves drain to false
       timers.shift()!()
       expect(await settled(d)).toBe(false)
       timers.shift()!()
       await turn()
       expect(ended).toEqual([{ why: 'closed' }])
-      expect(await settled(d)).toBe(true)
+      expect(await d).toBe(false)
     }
   })
 
@@ -349,7 +358,7 @@ describe('Link.drain()', () => {
     const a = dial(left)
     const b = listen(right)
     const heardA: Frame[] = []
-    let drainFromOnFrame: Promise<void> | undefined
+    let drainFromOnFrame: Promise<boolean> | undefined
     let drainFromOnEnd: Promise<void> | undefined
     let onEndRanBeforeDrain = false
 
@@ -359,7 +368,7 @@ describe('Link.drain()', () => {
       drainFromOnFrame = b.drain()
     })
     a.onEnd(() => {
-      drainFromOnEnd = a.drain()
+      drainFromOnEnd = a.drain().then((ok) => { expect(ok).toBe(false) })
       onEndRanBeforeDrain = true
     })
 
@@ -367,20 +376,24 @@ describe('Link.drain()', () => {
     await turn()
     await turn()
     expect(drainFromOnFrame).toBeDefined()
-    expect(await settled(drainFromOnFrame!)).toBe(true)
+    expect(await drainFromOnFrame!).toBe(true)
     expect(heardA).toEqual([tell('reply')])
 
-    // Pending drain resolves after onEnd runs AND strictly ahead of any drain() called inside onEnd
+    // Pending drain resolves to false after onEnd runs AND strictly ahead of any drain() called inside onEnd
     const resolutionOrder: string[] = []
     const [l2] = memoryPair()
     const a2 = dial(l2)
     let endedFlag = false
     a2.onEnd(() => {
       endedFlag = true
-      drainFromOnEnd = a2.drain().then(() => { resolutionOrder.push('from-onEnd') })
+      drainFromOnEnd = a2.drain().then((ok) => {
+        expect(ok).toBe(false)
+        resolutionOrder.push('from-onEnd')
+      })
     })
     a2.send(tell('pending'))
-    const pending = a2.drain().then(() => {
+    const pending = a2.drain().then((ok) => {
+      expect(ok).toBe(false)
       expect(endedFlag).toBe(true)
       resolutionOrder.push('before-close')
     })
@@ -418,17 +431,17 @@ describe('Link.drain()', () => {
 
     // 2,000 backpressured frames + 2,000 distinct drain barriers + trickle acks (O(1) amortized, triggers compaction)
     const count = 2000
-    const barriers: Array<Promise<void>> = []
+    const barriers: Array<Promise<boolean>> = []
     for (let i = 1; i <= count; i++) {
       a.send(tell(i))
       barriers.push(a.drain())
     }
     const resolved = new Array<boolean>(count).fill(false)
-    barriers.forEach((p, idx) => { void p.then(() => { resolved[idx] = true }) })
+    barriers.forEach((p, idx) => { void p.then((ok) => { resolved[idx] = ok }) })
     await turn()
     expect(resolved[0]).toBe(false)
 
-    // Trickle acks 1-by-1: every barrier resolves on its exact seq without quadratic stall
+    // Trickle acks 1-by-1: every barrier resolves to true on its exact seq without quadratic stall
     for (let seq = 3; seq <= 2 + count; seq++) {
       bare.send(wire({ taken: seq }))
     }
@@ -450,7 +463,7 @@ describe('Link.drain()', () => {
     await turn()
     expect(accepted).toBeDefined()
     accepted!.send(tell('from-accepted'))
-    await accepted!.drain()
+    expect(await accepted!.drain()).toBe(true)
     expect(clientHeard).toEqual([tell('from-accepted')])
     accepting.close()
 
@@ -465,38 +478,43 @@ describe('Link.drain()', () => {
     b.send({ kind: 'follow', id: 1, feature: 'f', view: 'v', args: {} })
     await turn()
 
-    // Held tell #1 -> link.drain() resolves immediately, but toB.drain() waits for hold + peer ack!
+    // Held tell #1 -> link.drain() resolves immediately to true, while toB.drain() waits and coalesces repeated calls!
     toB.tell('x', 'held-1')
     const peerDrain1 = toB.drain()
-    expect(await settled(a.drain())).toBe(true)
+    const peerDrain1Dup = toB.drain()
+    expect(peerDrain1Dup).toBe(peerDrain1)
+    expect(await a.drain()).toBe(true)
     expect(await settled(peerDrain1)).toBe(false)
 
     // Held tell #2 -> second barrier captures its own watermark
     toB.tell('x', 'held-2')
     const peerDrain2 = toB.drain()
+    expect(peerDrain2).not.toBe(peerDrain1)
     expect(await settled(peerDrain2)).toBe(false)
 
-    // Release ONLY round 1 -> peerDrain1 resolves once held-1 is acked; peerDrain2 stays pending!
+    // Release ONLY round 1 -> peerDrain1 resolves to true once held-1 is acked; peerDrain2 stays pending!
     releases.shift()!()
-    await peerDrain1
+    expect(await peerDrain1).toBe(true)
     expect(backend.told).toEqual([{ to: 'x', event: 'held-1' }])
     expect(await settled(peerDrain2)).toBe(false)
 
-    // Release round 2 -> peerDrain2 resolves once held-2 is acked
+    // Release round 2 -> peerDrain2 resolves to true once held-2 is acked
     releases.shift()!()
-    await peerDrain2
+    expect(await peerDrain2).toBe(true)
     expect(backend.told).toEqual([{ to: 'x', event: 'held-1' }, { to: 'x', event: 'held-2' }])
 
     // Peer.drain() when nothing is held delegates directly to link.drain()
-    expect(await settled(toB.drain())).toBe(true)
+    expect(await toB.drain()).toBe(true)
 
-    // Peer.drain() while held resolves cleanly if link closes before caughtUp ever fires
+    // Peer.drain() while held resolves to false if link closes before caughtUp ever fires
     toB.tell('x', 'never-released')
     const deadDrain = toB.drain()
+    const deadDrainDup = toB.drain()
+    expect(deadDrainDup).toBe(deadDrain)
     expect(await settled(deadDrain)).toBe(false)
     a.close()
-    await deadDrain
-    expect(await settled(toB.drain())).toBe(true)
+    expect(await deadDrain).toBe(false)
+    expect(await toB.drain()).toBe(false)
   })
 })
 
@@ -508,8 +526,8 @@ describe('Link.drain() under @apackdev/orderings', () => {
       const endedA: Ending[] = []
       b.onFrame((f) => { heardB.push(f) })
       a.onEnd((e) => { endedA.push(e) })
-      let drained1 = false
-      let drained2 = false
+      let drained1: boolean | undefined
+      let drained2: boolean | undefined
       let heardAtDrain1 = -1
       let heardAtDrain2 = -1
       let endedAtDrain1 = false
@@ -518,16 +536,16 @@ describe('Link.drain() under @apackdev/orderings', () => {
       schedule.does('a',
         ['send 1 and drain 1', () => {
           a.send(tell(1))
-          void a.drain().then(() => {
-            drained1 = true
+          void a.drain().then((ok) => {
+            drained1 = ok
             heardAtDrain1 = heardB.length
             endedAtDrain1 = endedA.length > 0
           })
         }],
         ['send 2 and drain 2', () => {
           a.send(tell(2))
-          void a.drain().then(() => {
-            drained2 = true
+          void a.drain().then((ok) => {
+            drained2 = ok
             heardAtDrain2 = heardB.length
             endedAtDrain2 = endedA.length > 0
           })
@@ -536,9 +554,9 @@ describe('Link.drain() under @apackdev/orderings', () => {
       schedule.does('b', ['reply', () => { b.send(tell('ok')) }])
 
       return () => {
-        expect([drained1, drained2]).toEqual([true, true])
-        if (!endedAtDrain1) expect(heardAtDrain1).toBeGreaterThanOrEqual(1)
-        if (!endedAtDrain2) expect(heardAtDrain2).toBeGreaterThanOrEqual(2)
+        expect([drained1, drained2]).toEqual([!endedAtDrain1, !endedAtDrain2])
+        if (drained1) expect(heardAtDrain1).toBeGreaterThanOrEqual(1)
+        if (drained2) expect(heardAtDrain2).toBeGreaterThanOrEqual(2)
       }
     }))
     expect(runs).toBeGreaterThan(10)
@@ -551,7 +569,7 @@ describe('Link.drain() under @apackdev/orderings', () => {
       const endedA: Ending[] = []
       ends.b.onFrame((f) => { heard.push(f) })
       ends.a.onEnd((e) => { endedA.push(e) })
-      let drained = false
+      let drained: boolean | undefined
       let heardAtDrain = 0
       let endedAtDrain = false
 
@@ -559,8 +577,8 @@ describe('Link.drain() under @apackdev/orderings', () => {
         ['send 1', () => { ends.a.send(tell(1)) }],
         ['send 2 and drain', () => {
           ends.a.send(tell(2))
-          void ends.a.drain().then(() => {
-            drained = true
+          void ends.a.drain().then((ok) => {
+            drained = ok
             heardAtDrain = heard.length
             endedAtDrain = endedA.length > 0
           })
@@ -569,8 +587,8 @@ describe('Link.drain() under @apackdev/orderings', () => {
       schedule.does('net', ['drop', () => { ends.drop() }])
 
       return () => {
-        expect(drained).toBe(true)
-        if (!endedAtDrain) expect(heardAtDrain).toBe(2)
+        expect(drained).toBe(!endedAtDrain)
+        if (drained) expect(heardAtDrain).toBe(2)
       }
     })
     expect(runs).toBeGreaterThan(20)
@@ -579,16 +597,22 @@ describe('Link.drain() under @apackdev/orderings', () => {
   it('resolves across every restart (lost) interleaving without hanging', async () => {
     const runs = await everyOrder((schedule) => {
       const ends = droppingMemoryEnds(schedule)
-      let drained = false
+      const endedA: Ending[] = []
+      ends.a.onEnd((e) => { endedA.push(e) })
+      let drained: boolean | undefined
+      let endedAtDrain = false
       schedule.does('a',
         ['send and drain', () => {
           ends.a.send(tell(1))
-          void ends.a.drain().then(() => { drained = true })
+          void ends.a.drain().then((ok) => {
+            drained = ok
+            endedAtDrain = endedA.length > 0
+          })
         }],
       )
       schedule.does('b', ['restart', () => { ends.restart() }])
       return () => {
-        expect(drained).toBe(true)
+        expect(drained).toBe(!endedAtDrain)
       }
     })
     expect(runs).toBeGreaterThan(5)
@@ -601,16 +625,16 @@ describe('Link.drain() under @apackdev/orderings', () => {
       const [left, right] = scheduledPair(schedule, ['a', 'b'], { tracked: true, resources: [resA, resB] })
       const a: Link = trackedLink(dial(left, { later: trackedLater(schedule, { label: 'laterA' }, resA) }), schedule, resA)
       const b: Link = trackedLink(listen(right, { later: trackedLater(schedule, { label: 'laterB' }, resB) }), schedule, resB)
-      let drained = false
+      let drained: boolean | undefined
       const peerB = trackedJoin(b, desk().port, schedule, resB)
-      let peerDrained = false
+      let peerDrained: boolean | undefined
       schedule.does('a',
         ['send', () => { a.send(tell(1)) }],
-        ['drain', () => { void a.drain().then(() => { drained = true }) }],
+        ['drain', () => { void a.drain().then((ok) => { drained = ok }) }],
       )
       schedule.does('b',
         ['tell', () => { peerB.tell('x', 2) }],
-        ['peer drain', () => { void peerB.drain().then(() => { peerDrained = true }) }],
+        ['peer drain', () => { void peerB.drain().then((ok) => { peerDrained = ok }) }],
       )
       return () => {
         expect([drained, peerDrained]).toEqual([true, true])
