@@ -49,8 +49,10 @@ toBackend.ask('threads', 'CREATE', { topic: 'one' }, (update) => {}, (outcome) =
 ```
 
 What `ask` returns is to be called when whoever asked has gone: the other end is told, and nothing more is heard
-for it. A `Following`'s `stop` does the same for a view. Every `Port` method and callback accepts an optional
-`how?: Sending` (`{ cause, private }`) to attach a causal tag or redact tap metadata.
+for it. A `Following`'s `stop` does the same for a view. Every `Port` method, callback, cancel handle, and `stop`
+accepts an optional `how?: Sending` (`{ cause, origin, private }`) to attach causal/origin metadata or redact tap
+metadata. `join` returns a `Peer` (`Port` plus `drain(): Promise<boolean>` and `Disposable` view subscriptions from
+`follow()`).
 
 A system that runs views gives each `Following` a `caughtUp(then, soon)`: call `then` once this view has been
 shown everything kept before the call. `soon` is true when an asker is blocked on it. With it, an answer reaches
@@ -102,10 +104,11 @@ backend.close('restarting') // or 'ended'
 |---|---|
 | `send(frame, { cause, origin, private })` | Sends a frame. Throws for one that cannot be sent, having taken no number. With no connection it waits |
 | `prepare(frame, how)` | Encodes a frame now and returns what `send` takes later, once, without encoding it again |
-| `onFrame((frame, cause, origin) => …)` | Each frame the other end sent, once each, in the order it sent them |
+| `onFrame((frame, cause, origin, isPrivate) => …)` | Each frame the other end sent, once each, in the order it sent them (`isPrivate` is `true` when sent `{ private: true }`) |
 | `onTraffic((traffic) => …)` | Each frame as it is numbered to go out and as it is taken in, as a tap sees it |
 | `onEnd((ending) => …)` | Once, when the link has ended, with why |
-| `close(bye)` | Ends the link, having sent what was sent, with a goodbye if one is given: `restarting` or `ended` |
+| `drain()` | Resolves to `true` once every frame accepted by `send` before this call is acknowledged (or immediately when open and idle), or `false` if the link ends first. Use `Peer.drain()` on the `Peer` returned by `join()` to wait for peer-held frames too |
+| `close(bye)` | Ends the link, having sent what was sent, with a goodbye if one is given: `restarting` or `ended`. `[Symbol.dispose]()` calls `close()` (works with `using` on `Link`, `Listener`, `Accepting`, `Transport`, and `Following`) |
 | `kept()` | How many numbers this end keeps because the other has not said it took them |
 | `waiting()` | How many frames wait to be numbered |
 | `awaiting()` | Says this end is owed something, so that a quiet connection is watched while it is. What it returns is called when that has come |
@@ -292,7 +295,7 @@ order, until it closes. It may say the longest message it carries (`most`) and h
 |---|---|
 | `socket(ws, { most })` | A browser's `WebSocket`, Node's `ws`: anything with their shared `send`, `close`, `readyState` and events. `most` (a positive whole number of bytes) is the longest message the server takes, where it has a limit. What is sent while it is opening waits for it to open, and is dropped if it is closed before it opens |
 | `port(p)` | A browser's `MessagePort`, Node's `worker_threads` port, Electron's `MessagePortMain` |
-| `stream(duplex, { most })` | A Unix domain socket or a named pipe: each message crosses with its kind and length before it. One longer than `most` bytes (a positive whole number, 128 MiB unless given) closes the stream, as does anything that is not a message, and the stream beneath is destroyed |
+| `stream(duplex, { most, initialBytes })` | A Unix domain socket or a named pipe: each message crosses with its kind and length before it. `initialBytes` feeds pre-read bytes (e.g. from a pre-link auth handshake) ahead of live `data`, even on an already-ended duplex, and `onData` automatically resumes a paused stream. One longer than `most` bytes (128 MiB unless given) closes the stream, as does anything that is not a message, and the stream beneath is destroyed |
 | `memoryPair()` | Two ends in memory, for specs |
 
 Whoever holds the socket opens it, with whatever it needs to be let in.

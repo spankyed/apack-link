@@ -36,7 +36,7 @@ for (const name of ['scheduledPair', 'memoryEnds', 'peers', 'hold', 'model', 'tr
   const floorTsc = path.join(ROOT, 'node_modules', 'typescript-5.7', 'bin', 'tsc')
   if (fs.existsSync(floorTsc)) tscBins.push(floorTsc)
   fs.writeFileSync(path.join(consumer, 'browser-check.ts'), `
-import { accept, dial, join, listen, memoryPair, port, socket, timers, type HoldStall, type JoinOptions, type Peer, type Prepared } from '@apackdev/link'
+import { accept, dial, join, listen, memoryPair, port, socket, stream, timers, type DuplexLike, type HoldStall, type JoinOptions, type Peer, type Prepared, type StreamOptions } from '@apackdev/link'
 
 const [left, right] = memoryPair()
 using a = dial(left, { bound: { kept: { frames: 64 }, waiting: { size: 1024 * 1024 } } })
@@ -45,19 +45,29 @@ const size: number = p.size
 void size
 a.send(p)
 a.send({ kind: 'tell', to: 'x', event: 2 }, { private: true })
+a.onFrame((_frame, _cause, _origin, isPrivate) => { const priv: true | undefined = isPrivate; void priv })
+const drainedLink: Promise<boolean> = a.drain()
 const opts: JoinOptions = { bound: { frames: 100 }, onStall: (s: HoldStall) => { void s.views } }
 using b = listen(right)
 const remote: Peer = join(b, { tell: () => {}, ask: () => () => {}, follow: () => ({ stop: () => {} }) }, opts)
+const cancel = remote.ask('svc', 'Q', {}, () => {}, () => {}, { private: true })
+cancel({ cause: 'abort', private: true })
 using sub = remote.follow('f', 'v', {}, () => {}, () => {})
+sub.stop({ cause: 'done', private: true })
+const drainedPeer: Promise<boolean> = remote.drain()
 using listener = listen()
 using accepting = accept<string>(() => {})
 using pair0 = memoryPair()[0]
-void [sub, listener, accepting, pair0]
+void [drainedLink, drainedPeer, sub, listener, accepting, pair0]
 void (() => {
   const ch = new MessageChannel()
   using pt = port(ch.port1)
   using st = socket(new WebSocket('wss://example.invalid'))
+  const streamOpts: StreamOptions = { most: 65536, initialBytes: new Uint8Array(0) }
+  const duplex: DuplexLike = { write: () => {}, end: () => {}, resume: () => {}, on: () => {} }
+  using sp = stream(duplex, streamOpts)
   dial(pt)
+  dial(sp)
   dial(() => st, { reopen: { clock: timers } })
 })
 `)
