@@ -539,6 +539,33 @@ describe('stream() initialBytes', () => {
         globalThis.queueMicrotask = origQueueMicrotask
       }
     }
+
+    // 11. Explicitly paused Node PassThrough stays paused until onData attaches, then resumes and delivers initialBytes ahead of live chunks
+    {
+      const { PassThrough } = await import('node:stream')
+      const pt = new PassThrough()
+      pt.pause()
+      pt.write(encodeText('live-after-pause'))
+      const tPaused = stream(pt, { initialBytes: encodeText('pre-read') })
+      expect(pt.isPaused()).toBe(true)
+      const heard: Message[] = []
+      tPaused.onData((m) => { heard.push(m) })
+      expect(pt.isPaused()).toBe(false)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(heard).toEqual(['pre-read', 'live-after-pause'])
+      tPaused.close()
+    }
+
+    // 12. Does not call resume() on already-ended, aborted, destroyed, or errored duplexes
+    for (const dead of [{ readableEnded: true }, { readableAborted: true }, { destroyed: true }, { errored: new Error('E') }] as const) {
+      let resumed = 0
+      const f = fakeDuplex(dead)
+      const withResume: DuplexLike = { ...f.duplex, resume: () => { resumed++ } }
+      const t = stream(withResume, { initialBytes: encodeText('x') })
+      t.onData(() => {})
+      await Promise.resolve()
+      expect(resumed).toBe(0)
+    }
   })
 })
 

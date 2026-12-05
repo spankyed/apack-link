@@ -247,10 +247,10 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
   let connections = 0
   /** What calls off each thing on a clock, by its number. */
   const calledOff = new Map<number, () => void>()
-  /** Pending `drain()` resolvers, by their barrier id, and the latest coalescable barrier keyed by watermark. */
+  /** Pending `drain()` resolvers, by their barrier id, and the latest coalescable barrier. */
   const drains = new Map<number, (ok: boolean) => void>()
   let drainIds = 0
-  let currentDrain: { readonly id: number; readonly target: number; readonly seq: number; readonly promise: Promise<boolean> } | undefined
+  let currentDrain: { readonly id: number; readonly promise: Promise<boolean> } | undefined
   /** Tells each tap. A tap that throws is not this link's to report, and does not stop it. */
   const tap = (traffic: Traffic): void => {
     for (const entry of [...taps]) if (entry.active) try { entry.fn(traffic) } catch { /* the tap's */ }
@@ -420,15 +420,18 @@ function end(role: 'dials' | 'listens', over: Transport | (() => Transport) | un
       const waiting = state.waiting.length - state.waitingHead
       const kept = state.kept.length - state.keptHead
       if (!waiting && !kept) return Promise.resolve(true)
-      const target = waiting ? state.waitingPopped + waiting : 0
-      const seq = waiting ? 0 : state.sent
-      if (currentDrain && currentDrain.target === target && currentDrain.seq === seq) return currentDrain.promise
+      if (currentDrain && state.drainsHead < state.drains.length) {
+        const last = state.drains[state.drains.length - 1]!
+        if (last.id === currentDrain.id && (waiting ? last.target === state.waitingPopped + waiting : last.seq === state.sent)) {
+          return currentDrain.promise
+        }
+      }
       const id = ++drainIds
       const promise = new Promise<boolean>((resolve) => {
         drains.set(id, resolve)
         tell({ is: 'drain', id })
       })
-      currentDrain = { id, target, seq, promise }
+      currentDrain = { id, promise }
       return promise
     },
     carry,

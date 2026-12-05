@@ -15,6 +15,7 @@ export default {
     'src/peer.ts',
     'src/frames.ts',
     'src/codec.ts',
+    'src/stream.ts',
   ],
   reporters: ['progress', 'clear-text'],
   coverageAnalysis: 'perTest',
