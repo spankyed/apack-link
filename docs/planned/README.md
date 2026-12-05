@@ -14,7 +14,7 @@ runtime dependencies, no silent framing bypass).
 |---|---|---|---|
 | **Done** | [1. Dedicated wire `origin` / metadata slot](#1-dedicated-wire-origin--metadata-slot-p1) | Exact cross-system causal edges across `@apackdev/link`, deleting ~150 lines of conservative blinding heuristics in `apack-state/src/inspect.ts` without colliding with `monorepo`'s W3C `PerformanceCarrier` in `Sending.cause` | `apack-state/docs/planned/wire-correlation-ids.md` (+ `AS-1`/`AS-3` if bundled) |
 | **Done** | [2. Native `[Symbol.dispose]()` (`using`) support](#2-native-symboldispose-using-support-p2) | Uniform `using` teardown on `Link`, `Listener`, `Accepting`, `Following`, and `Transport`, matching `apack-state` (`System`, `Connected`, `DefectGuard`) and `monorepo` | `apack-state`, `monorepo` |
-| **P2** | [3. `Link.drain()` flush-acked barrier](#3-linkdrain-flush-acked-barrier-p2) | Awaitable peer-acknowledgement barrier for graceful shutdown and pack hot-reload/uninstall before `close()` | `apack-state/docs/planned/pack-fault-containment-and-drain.md` |
+| **Done** | [3. `Link.drain()` flush-acked barrier](#3-linkdrain-flush-acked-barrier-p2) | Awaitable peer-acknowledgement barrier for graceful shutdown and pack hot-reload/uninstall before `close()` | `apack-state/docs/planned/pack-fault-containment-and-drain.md` |
 | **P2** | [4. `stream(duplex, { initialBytes })` & `Sending` symmetry](#4-streamduplex--initialbytes--and-sending-symmetry-p2) | Removes `socket.unshift` + `closedDuringHandoff` microtask handoff workaround in `monorepo`'s `tool-client.ts`; preserves `private` on inbound `onFrame` and allows `Sending` on `left`/`unfollow` | `monorepo` (`packages/apack-host/src/transport/tool-client.ts`) |
 
 ---
@@ -93,12 +93,15 @@ await acknowledgement of already-queued frames (and peer-held frames) without po
 
 ### Proposed Design
 
-- Add `drain(): Promise<void>` on `Link` (and optionally on the peer returned by `join()`, or coordinated so held
-  frames release first):
-  - Captures a barrier watermark for all frames accepted before `drain()` was called.
-  - Resolves once every frame up to that watermark has been acknowledged (`taken >= watermark`) **or** when the link
-    ends (`onEnd`), whichever comes first — never hangs on a dead link.
-  - Purely event-driven in `core.ts` / `link.ts` (no clock or polling; obeys "a link never waits on a clock").
+- Add `drain(): Promise<boolean>` on `Link` and on `Peer` (returned by `join()`, waiting for held frames to leave the
+  peer hold after active views' `caughtUp` callbacks settle before chaining `link.drain()`):
+  - Captures a barrier watermark for all frames accepted before `drain()` was called, coalescing identical watermarks
+    in O(1) (including overtaken `shown` updates).
+  - Resolves to `true` once every frame up to that watermark has been acknowledged (`taken >= watermark`, or
+    immediately on an open idle link), or to `false` when the link ends (`onEnd`) before acknowledgement (or
+    immediately on an already-ended link) — never hangs on a dead link.
+  - Purely event-driven in `core.ts` / `link.ts` / `peer.ts` (no clock or polling; obeys "a link never waits on a
+    clock").
   - Callers needing a shutdown deadline race `drain()` against their own `Clock` / `AbortSignal` before calling
     `close()`.
 

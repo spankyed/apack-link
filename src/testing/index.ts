@@ -99,6 +99,7 @@ export function trackedLink<L extends Link>(link: L, schedule: Schedule, resourc
     },
     close: (bye) => { schedule.write(resource); link.close(bye) },
     [Symbol.dispose]: () => { schedule.write(resource); link.close() },
+    drain: () => { schedule.write(resource); return link.drain() },
     kept: () => { schedule.read(resource); return link.kept() },
     waiting: () => { schedule.read(resource); return link.waiting() },
     awaiting: () => {
@@ -168,6 +169,7 @@ export function trackedJoin(link: Link, mine: Port, schedule: Schedule, resource
       const stop = (): void => { schedule.write(resource); following.stop() }
       return { stop, [Symbol.dispose]: () => { stop() } }
     },
+    drain: () => { schedule.write(resource); return remote.drain() },
   }
 }
 

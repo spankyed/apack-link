@@ -332,6 +332,14 @@ interface Link {
   close(bye?: Bye): void
   /** Closes the link. Equivalent to `close()`. */
   [Symbol.dispose](): void
+  /**
+   * Resolves to `true` once every frame accepted by `send` before this call has been acknowledged by the other end
+   * (or immediately on an open link with nothing kept or waiting), or to `false` when the link ends (`onEnd`) before
+   * acknowledgement (or immediately on an already-ended link). Waits on no clock: race it with your own clock or
+   * `AbortSignal` before calling `close`. Frames still held in `join()` waiting for a local view's `caughtUp` have
+   * not been passed to `send` yet; use `Peer.drain()` on the `Peer` returned by `join()` to wait for those as well.
+   */
+  drain(): Promise<boolean>
   /** How many numbers this end keeps because the other has not said it took them: a frame, or a part of one. */
   kept(): number
   /** How many frames wait to be numbered, because the other end is behind or there is no connection. */
@@ -478,7 +486,7 @@ type Outcome = { readonly ok: true; readonly value: unknown } | { readonly ok: f
 
 ### `Peer`
 
-A remote system reached across a link: what `join` returns, with `Disposable` view subscriptions.
+A remote system reached across a link: what `join` returns, with `Disposable` view subscriptions and a peer-hold-aware `drain()` barrier.
 
 ```ts
 interface Peer extends Port {
@@ -490,6 +498,12 @@ interface Peer extends Port {
     over: (failure: Failure, how?: Sending) => void,
     how?: Sending,
   ): Following & Disposable
+  /**
+   * Resolves to `true` once every frame emitted through this peer before this call has left the peer hold (after
+   * active views' `caughtUp` callbacks settle) and been acknowledged by the other end of the link, or to `false`
+   * when the link ends before acknowledgement (or immediately on an already-ended link).
+   */
+  drain(): Promise<boolean>
 }
 ```
 
