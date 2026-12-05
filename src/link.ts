@@ -475,12 +475,18 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
     const closes = once()
     let first = true
     let closed = false
+    let closedUnderlying = false
+    /** Closes the underlying transport at most once across relay, shut, and turnAway. */
+    const closeUnderlying = (swallow: boolean): void => {
+      if (closedUnderlying) return
+      closedUnderlying = true
+      if (!swallow) { transport.close(); return }
+      try { transport.close() } catch { /* it has gone already */ }
+    }
     // What a link is handed: the connection, with what arrived first handed over again.
-    let relayClosing = false
     const relayClose = (): void => {
-      if (closed || relayClosing) return
-      relayClosing = true
-      transport.close()
+      if (closed) return
+      closeUnderlying(false)
     }
     const relay: Transport & Disposable = {
       send: (message) => transport.send(message),
@@ -500,7 +506,7 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
       if (closed) return
       closed = true
       untrack()
-      try { transport.close() } catch { /* it has gone already */ }
+      closeUnderlying(true)
     }
     const mine = open.get(owner) ?? new Set()
     open.set(owner, mine.add(shut))
@@ -515,7 +521,7 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
       if (saying !== 'nothing') {
         try { transport.send(codec.list([codec.encode({ link: LINK, session: '', taken: 0 } satisfies Hello), ...(saying === 'lost' ? [codec.encode({ lost: true } satisfies Lost)] : [])])) } catch { /* it has gone already, which says as much */ }
       }
-      try { transport.close() } catch { /* it has gone already */ }
+      closeUnderlying(true)
     }
     transport.onClose(() => {
       closed = true

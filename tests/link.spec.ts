@@ -1380,4 +1380,31 @@ describe('Symbol.dispose (using)', () => {
     expect(acceptedEnded).toEqual([{ why: 'closed' }, { why: 'closed' }])
     expect(clientEnded).toEqual([{ why: 'closed' }, { why: 'closed' }])
   })
+
+  it('closes an async-closing accepted transport at most once across link close and accepting dispose', async () => {
+    const [clientEnd, rawServerEnd] = memoryPair()
+    let underlyingCloses = 0
+    let pendingServerClose: (() => void) | undefined
+    const asyncServerEnd: import('../src/index.ts').Transport = {
+      send: (m) => rawServerEnd.send(m),
+      onData: (cb) => rawServerEnd.onData(cb),
+      onClose: (cb) => { pendingServerClose = cb },
+      close: () => { underlyingCloses++ },
+    }
+    let acceptedLink: Link | undefined
+    {
+      using accepting = accept<string>((link) => { acceptedLink = link })
+      const client = dial(clientEnd)
+      accepting.take(asyncServerEnd, 'owner-1')
+      await turn()
+      expect(acceptedLink).toBeDefined()
+      // Link closes relay on async-closing transport (onClose has NOT fired yet)
+      acceptedLink![Symbol.dispose]()
+      // Accepting now disposes (running shut()) before transport.onClose fires
+      accepting[Symbol.dispose]()
+      pendingServerClose?.()
+      client.close()
+    }
+    expect(underlyingCloses).toBe(1)
+  })
 })

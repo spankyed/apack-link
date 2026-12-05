@@ -296,24 +296,70 @@ describe('transport Symbol.dispose (using)', () => {
       }
     })
 
-    // carried close / Symbol.dispose is throw-idempotent when underlying real.close() throws
+    // carried close / Symbol.dispose is throw-idempotent when underlying real.close() throws,
+    // does not double-settle outside() if peer onClose already fired synchronously, and runs all onClose listeners
     await everyOrder((schedule) => {
       let realCloses = 0
-      let closeEvents = 0
+      let firstClose = 0
+      let secondClose = 0
+      const boom = new Error('boom')
       const throwing: import('../src/index.ts').Transport = {
         send: () => {},
         onData: () => {},
         onClose: () => {},
-        close: () => { realCloses++; throw new Error('boom') },
+        close: () => { realCloses++; throw boom },
       }
       const [left] = carried(schedule, [throwing, memoryPair()[1]])
-      left.onClose(() => { closeEvents++ })
-      expect(() => left[Symbol.dispose]()).toThrow('boom')
+      left.onClose(() => { firstClose++; throw new Error('listener boom') })
+      left.onClose(() => { secondClose++ })
+      let caught: unknown
+      try { left[Symbol.dispose]() } catch (error) { caught = error }
+      expect(caught).toBe(boom)
       // Second dispose must NOT call real.close() again
       expect(() => left[Symbol.dispose]()).not.toThrow()
       return () => {
-        expect([realCloses, closeEvents]).toEqual([1, 1])
+        expect([realCloses, firstClose, secondClose]).toEqual([1, 1, 1])
       }
     })
+
+    // Direct schedule spy verifies outside() resolver is invoked strictly once (never double-settled)
+    {
+      let peerCloseCb: (() => void) | undefined
+      let realCloses = 0
+      let localClosed = 0
+      let outsideCalls = 0
+      let outsideSettled = 0
+      const syncBoom = new Error('sync boom')
+      const spySchedule = {
+        later: (_lane: unknown, run: () => void) => { run() },
+        outside: () => {
+          outsideCalls++
+          return () => { outsideSettled++ }
+        },
+      } as unknown as import('@apackdev/orderings').Schedule
+      const peerEnd: import('../src/index.ts').Transport = {
+        send: () => {},
+        onData: () => {},
+        onClose: (cb) => { peerCloseCb = cb },
+        close: () => {},
+      }
+      const syncThrowEnd: import('../src/index.ts').Transport = {
+        send: () => {},
+        onData: () => {},
+        onClose: () => {},
+        close: () => {
+          realCloses++
+          peerCloseCb?.()
+          throw syncBoom
+        },
+      }
+      const [left] = carried(spySchedule, [syncThrowEnd, peerEnd])
+      left.onClose(() => { localClosed++ })
+      let caught: unknown
+      try { left[Symbol.dispose]() } catch (error) { caught = error }
+      expect(caught).toBe(syncBoom)
+      expect(() => left[Symbol.dispose]()).not.toThrow()
+      expect([realCloses, localClosed, outsideCalls, outsideSettled]).toEqual([1, 1, 1, 1])
+    }
   })
 })
