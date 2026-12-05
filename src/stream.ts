@@ -11,6 +11,8 @@ export interface DuplexLike {
   write(chunk: Uint8Array): unknown
   /** How much of what was written is not yet handed on. */
   readonly writableLength?: number
+  /** Whether the writable side has already ended before `send()` runs. */
+  readonly writableEnded?: boolean
   /** Whether the readable side has already ended before `stream()` attached listeners. */
   readonly readableEnded?: boolean
   /** Whether the readable side was aborted (e.g. TCP RST) before `stream()` attached listeners. */
@@ -181,7 +183,7 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
   }
   return {
     send: (message) => {
-      if (phase === 'closed' || duplex.destroyed || duplex.errored != null) return
+      if (phase === 'closed' || duplex.destroyed || duplex.writableEnded || duplex.errored != null) return
       const body = typeof message === 'string' ? encoder.encode(message) : message
       // Longer than the other end takes, or than a head can say: this stream cannot carry it.
       if (body.length > most) {
@@ -206,11 +208,19 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
         queueMicrotask(() => {
           if (phase !== 'draining') return
           phase = 'live'
-          if (pending > 0) take()
+          let takeError: { readonly error: unknown } | undefined
+          if (pending > 0) {
+            try { take() } catch (error) { takeError = { error } }
+          }
           if (endQueued && phase === 'live') {
             endQueued = false
-            closes.fire()
+            if (takeError) {
+              try { closes.fire() } catch { /* preserve take error */ }
+            } else {
+              closes.fire()
+            }
           }
+          if (takeError) throw takeError.error
         })
       } else {
         phase = 'live'

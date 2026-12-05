@@ -129,6 +129,8 @@ interface DuplexLike {
   write(chunk: Uint8Array): unknown
   /** How much of what was written is not yet handed on. */
   readonly writableLength?: number
+  /** Whether the writable side has already ended before `send()` runs. */
+  readonly writableEnded?: boolean
   /** Whether the readable side has already ended before `stream()` attached listeners. */
   readonly readableEnded?: boolean
   /** Whether the readable side was aborted (e.g. TCP RST) before `stream()` attached listeners. */

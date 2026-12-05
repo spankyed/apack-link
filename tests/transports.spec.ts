@@ -232,11 +232,12 @@ describe('stream() initialBytes', () => {
     for (const c of chunks) { out.set(c, at); at += c.length }
     return out
   }
-  const fakeDuplex = (opts: { readableEnded?: boolean; readableAborted?: boolean; destroyed?: boolean; errored?: unknown } = {}) => {
+  const fakeDuplex = (opts: { writableEnded?: boolean; readableEnded?: boolean; readableAborted?: boolean; destroyed?: boolean; errored?: unknown } = {}) => {
     const listeners: { data?: (chunk: Uint8Array) => void; end?: () => void; close?: () => void } = {}
     let ended = 0
     let destroyed = 0
     const duplex: DuplexLike = {
+      ...(opts.writableEnded === undefined ? {} : { writableEnded: opts.writableEnded }),
       ...(opts.readableEnded === undefined ? {} : { readableEnded: opts.readableEnded }),
       ...(opts.readableAborted === undefined ? {} : { readableAborted: opts.readableAborted }),
       ...(opts.destroyed === undefined ? {} : { destroyed: opts.destroyed }),
@@ -465,9 +466,9 @@ describe('stream() initialBytes', () => {
     await Promise.resolve()
     expect(raceEvents).toEqual(['data:joined-before-end', 'close'])
 
-    // 8. send() skips duplex.write() on an already-destroyed or errored duplex while initialBytes waits to drain,
+    // 8. send() skips duplex.write() on an already-destroyed, writableEnded, or errored duplex while initialBytes waits to drain,
     //    but still writes on a half-closed (readableEnded only) duplex
-    for (const deadOpts of [{ destroyed: true }, { errored: new Error('EPIPE') }] as const) {
+    for (const deadOpts of [{ destroyed: true }, { writableEnded: true }, { errored: new Error('EPIPE') }] as const) {
       let writes = 0
       const fDead = fakeDuplex(deadOpts)
       const origWrite = fDead.duplex.write
@@ -479,7 +480,8 @@ describe('stream() initialBytes', () => {
       tDead.onClose(() => { evDead.push('close') })
       tDead.onData((m) => { evDead.push(`data:${m as string}`) })
       await Promise.resolve()
-      expect(evDead).toEqual(['data:tail', 'close'])
+      if ('writableEnded' in deadOpts) expect(evDead).toEqual(['data:tail'])
+      else expect(evDead).toEqual(['data:tail', 'close'])
     }
     {
       let writes = 0
@@ -510,6 +512,30 @@ describe('stream() initialBytes', () => {
       tTwo.onData((m) => { bHeard.push(m) })
       await Promise.resolve()
       expect([aHeard, bHeard]).toEqual([['once-each'], ['once-each']])
+    }
+
+    // 10. Throwing onData listener during initialBytes drain on an already-ended duplex still fires onClose and preserves its error
+    {
+      const tasks: Array<() => void> = []
+      const origQueueMicrotask = globalThis.queueMicrotask
+      globalThis.queueMicrotask = (fn) => { tasks.push(fn) }
+      try {
+        const boom = new Error('onData boom')
+        const fThrow = fakeDuplex({ readableEnded: true })
+        const tThrow = stream(fThrow.duplex, { initialBytes: encodeText('trigger') })
+        let closed1 = 0
+        let closed2 = 0
+        tThrow.onClose(() => { closed1++; throw new Error('onClose boom') })
+        tThrow.onClose(() => { closed2++ })
+        tThrow.onData(() => { throw boom })
+        expect(tasks).toHaveLength(1)
+        let caught: unknown
+        try { tasks.shift()!() } catch (error) { caught = error }
+        expect(caught).toBe(boom)
+        expect([closed1, closed2]).toEqual([1, 1])
+      } finally {
+        globalThis.queueMicrotask = origQueueMicrotask
+      }
     }
   })
 })
