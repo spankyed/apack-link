@@ -39,12 +39,21 @@ export function carried(schedule: Schedule, pair: readonly [Transport, Transport
     })
     const close = (): void => {
       if (here.closed) return
+      here.closed = true
       // Closed at once here, as the ends in memory are: the real close is heard by the other side in its turn, and
       // the run waits for it as for a message.
-      if (!there.over) here.away.push(schedule.outside())
-      here.real.close()
-      here.closed = true
-      for (const closed of closes) closed()
+      const pending = !there.over ? schedule.outside() : undefined
+      if (pending) here.away.push(pending)
+      try { here.real.close() } catch (error) {
+        if (pending) {
+          const at = here.away.indexOf(pending)
+          if (at >= 0) here.away.splice(at, 1)
+          pending()
+        }
+        throw error
+      } finally {
+        for (const closed of closes) closed()
+      }
     }
     return {
       send: (message) => {

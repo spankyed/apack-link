@@ -295,5 +295,25 @@ describe('transport Symbol.dispose (using)', () => {
         expect([c1, c2, c3]).toEqual([1, 1, 1])
       }
     })
+
+    // carried close / Symbol.dispose is throw-idempotent when underlying real.close() throws
+    await everyOrder((schedule) => {
+      let realCloses = 0
+      let closeEvents = 0
+      const throwing: import('../src/index.ts').Transport = {
+        send: () => {},
+        onData: () => {},
+        onClose: () => {},
+        close: () => { realCloses++; throw new Error('boom') },
+      }
+      const [left] = carried(schedule, [throwing, memoryPair()[1]])
+      left.onClose(() => { closeEvents++ })
+      expect(() => left[Symbol.dispose]()).toThrow('boom')
+      // Second dispose must NOT call real.close() again
+      expect(() => left[Symbol.dispose]()).not.toThrow()
+      return () => {
+        expect([realCloses, closeEvents]).toEqual([1, 1])
+      }
+    })
   })
 })

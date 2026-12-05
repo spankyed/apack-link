@@ -1,6 +1,6 @@
 // Real Chromium browser + Web Worker tests for MessagePort (`port()`) and WebSocket (`socket()`).
 import { describe, expect, it } from 'vitest'
-import { dial, join, port, socket, timers, type Ending, type Outcome } from '../../src/index.js'
+import { dial, join, listen, memoryPair, port, socket, timers, type Ending, type Outcome } from '../../src/index.js'
 import { msgpack } from '../support/msgpack.js'
 
 const until = async (check: () => boolean, ms = 5000): Promise<void> => {
@@ -166,5 +166,30 @@ describe('real browser environment', () => {
       expect([...(outcomes[0].value as Uint8Array)]).toEqual([255, 254, 213, 127, 0])
     }
     link.close('ended')
+  })
+
+  it('supports native Symbol.dispose (using) on Link, Transport, and Following in Chromium', async () => {
+    const [left, right] = memoryPair()
+    let endedA = 0
+    let endedB = 0
+    let stopped = 0
+    {
+      using a = dial(left)
+      using b = listen(right)
+      a.onEnd(() => { endedA++ })
+      b.onEnd(() => { endedB++ })
+      join(b, {
+        tell: () => {},
+        ask: () => () => {},
+        follow: () => ({ stop: () => { stopped++ } }),
+      })
+      const peer = join(a, { tell: () => {}, ask: () => () => {}, follow: () => ({ stop: () => {} }) })
+      {
+        using _sub = peer.follow('f', 'v', {}, () => {}, () => {})
+        await until(() => true)
+      }
+      await until(() => stopped === 1)
+    }
+    expect([endedA, endedB, stopped]).toEqual([1, 1, 1])
   })
 })

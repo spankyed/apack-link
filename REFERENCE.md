@@ -245,7 +245,7 @@ type Id = number
 Joins a system to the other end of a link: `mine` is what this system offers, and what is returned is what the other does.
 
 ```ts
-join(link: Link, mine: Port, options?: JoinOptions): Omit<Port, "follow"> & { follow(feature: string, view: string, args: unknown, shown: (update: unknown, how?: Sending) => void, over: (failure: Failure, how?: Sending) => void, how?: Sending): Following & Disposable; }
+join(link: Link, mine: Port, options?: JoinOptions): Peer
 ```
 
 ### `JoinOptions`
@@ -474,6 +474,23 @@ How an ask ended. A system's own outcomes pass through as they are; these are th
 
 ```ts
 type Outcome = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly failure: Failure }
+```
+
+### `Peer`
+
+A remote system reached across a link: what `join` returns, with `Disposable` view subscriptions.
+
+```ts
+interface Peer extends Port {
+  follow(
+    feature: string,
+    view: string,
+    args: unknown,
+    shown: (update: unknown, how?: Sending) => void,
+    over: (failure: Failure, how?: Sending) => void,
+    how?: Sending,
+  ): Following & Disposable
+}
 ```
 
 ### `port`
@@ -988,7 +1005,7 @@ Joins `link` and `mine` while attributing every peer-hold, port-call, async answ
 callback mutation on this end to `resource` for wakeup-tree DPOR.
 
 ```ts
-trackedJoin(link: Link, mine: Port, schedule: Schedule, resource: Resource, options?: JoinOptions): Omit<Port, "follow"> & { follow(feature: string, view: string, args: unknown, shown: (update: unknown, how?: Sending) => void, over: (failure: Failure, how?: Sending) => void, how?: Sending): Following & Disposable; }
+trackedJoin(link: Link, mine: Port, schedule: Schedule, resource: Resource, options?: JoinOptions): Peer
 ```
 
 ### `trackedLater`

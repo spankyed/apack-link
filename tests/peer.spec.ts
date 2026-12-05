@@ -1,7 +1,8 @@
 // Peer hold bounds, stall recovery, caughtUp ordering and error isolation, and join invariants.
 import { describe, expect, it } from 'vitest'
-import { dial, join, listen, memoryPair, type Ending, type Failure, type HoldStall, type Outcome, type Traffic } from '../src/index.ts'
-import { asking, desk, watching } from '../src/testing/index.ts'
+import { everyOrder } from '@apackdev/orderings'
+import { dial, join, listen, memoryPair, type Ending, type Failure, type HoldStall, type Outcome, type Peer, type Traffic } from '../src/index.ts'
+import { asking, desk, memoryEnds, model, scheduledPair, trackedJoin, trackedLink, watching } from '../src/testing/index.ts'
 
 const turn = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve) })
 
@@ -506,5 +507,44 @@ describe('caughtUp ordering, error isolation, and hold semantics', () => {
       closedSub[Symbol.dispose]()
     }
     expect(overs).toEqual([{ kind: 'disconnected', message: 'The link closed' }])
+  })
+
+  it('supports using / Symbol.dispose on Peer, trackedLink, trackedJoin, memoryEnds, model().end(), and desk()', async () => {
+    // Desk following supports Symbol.dispose
+    const d = desk()
+    const sub = d.port.follow('f', 'v', {}, () => {}, () => {})
+    sub[Symbol.dispose]?.()
+    expect(d.views[0]!.stopped).toBe(1)
+
+    // trackedLink, trackedJoin (Peer), memoryEnds, and model().end()
+    await everyOrder((schedule) => {
+      const resA = schedule.resource('a')
+      const resB = schedule.resource('b')
+      const [l, r] = scheduledPair(schedule, ['a', 'b'], { tracked: true, resources: [resA, resB] })
+      const backend = desk()
+      let endedA = 0
+      let endedB = 0
+      {
+        using a = trackedLink(dial(l), schedule, resA)
+        using b = trackedLink(listen(r), schedule, resB)
+        a.onEnd(() => { endedA++ })
+        b.onEnd(() => { endedB++ })
+        const peer: Peer = trackedJoin(a, desk().port, schedule, resA)
+        trackedJoin(b, backend.port, schedule, resB)
+        {
+          using _s = peer.follow('f', 'v', {}, () => {}, () => {})
+        }
+      }
+      const held = model()
+      const ends = memoryEnds(schedule, { tracked: true }, held)
+      let modelEnded = 0
+      {
+        using ma = ends.a
+        ma.onEnd(() => { modelEnded++ })
+      }
+      return () => {
+        expect([endedA, endedB, modelEnded]).toEqual([1, 1, 1])
+      }
+    })
   })
 })

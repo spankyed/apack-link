@@ -476,7 +476,12 @@ export function accept<Owner>(onLink: (link: Link, owner: Owner) => void, option
     let first = true
     let closed = false
     // What a link is handed: the connection, with what arrived first handed over again.
-    const relayClose = (): void => { if (!closed) transport.close() }
+    let relayClosing = false
+    const relayClose = (): void => {
+      if (closed || relayClosing) return
+      relayClosing = true
+      transport.close()
+    }
     const relay: Transport & Disposable = {
       send: (message) => transport.send(message),
       onData: (heard) => { hears.push(heard) },

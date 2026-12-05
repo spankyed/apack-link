@@ -50,6 +50,18 @@ export interface Following {
   caughtUp?(then: () => void, soon: boolean): void
 }
 
+/** A remote system reached across a link: what `join` returns, with `Disposable` view subscriptions. */
+export interface Peer extends Port {
+  follow(
+    feature: string,
+    view: string,
+    args: unknown,
+    shown: (update: unknown, how?: Sending) => void,
+    over: (failure: Failure, how?: Sending) => void,
+    how?: Sending,
+  ): Following & Disposable
+}
+
 /**
  * Payload-free diagnostic snapshot reported when the peer hold exceeds `bound` because one or more views did not
  * catch up. Never carries frame payloads, arguments, or causes.
@@ -150,16 +162,7 @@ interface Held {
 interface Round { readonly upTo: number; readonly waiting: Set<Work> }
 
 /** Joins a system to the other end of a link: `mine` is what this system offers, and what is returned is what the other does. */
-export function join(link: Link, mine: Port, options: JoinOptions = {}): Omit<Port, 'follow'> & {
-  follow(
-    feature: string,
-    view: string,
-    args: unknown,
-    shown: (update: unknown, how?: Sending) => void,
-    over: (failure: Failure, how?: Sending) => void,
-    how?: Sending,
-  ): Following & Disposable
-} {
+export function join(link: Link, mine: Port, options: JoinOptions = {}): Peer {
   const boundFrames = options.bound?.frames ?? HOLD_BOUND.frames
   const boundSize = options.bound?.size ?? HOLD_BOUND.size
   if (!isBound(boundFrames, 1)) throw new RangeError('bound.frames is 1 at least')
@@ -483,7 +486,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Omit<Po
       return () => { if (asked.delete(id)) { settle(); hand({ frame: { kind: 'left', id } }) } }
     },
     follow: (feature, view, args, shown, over, how) => {
-      if (closed) { over(disconnected()); const stop = (): void => {}; return { stop, [Symbol.dispose]: stop } }
+      if (closed) { over(disconnected()); return { stop: () => {}, [Symbol.dispose]: () => {} } }
       const id = ++views
       followed.set(id, { shown, over })
       hand({
@@ -492,7 +495,7 @@ export function join(link: Link, mine: Port, options: JoinOptions = {}): Omit<Po
         refused: () => { if (followed.delete(id)) over(unsendable()); return undefined },
       })
       const stop = (): void => { if (followed.delete(id)) hand({ frame: { kind: 'unfollow', id } }) }
-      return { stop, [Symbol.dispose]: stop }
+      return { stop, [Symbol.dispose]: () => { stop() } }
     },
   }
 }

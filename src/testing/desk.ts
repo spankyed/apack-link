@@ -63,7 +63,7 @@ export function desk(does: { tell?(to: string, event: unknown, how?: Sending): v
         made.views.push(viewed)
         const more = does.follow?.(viewed)
         const stop = (): void => { viewed.stopped++ }
-        return { stop, [Symbol.dispose]: stop, ...(more ?? {}) }
+        return { stop, [Symbol.dispose]: () => { stop() }, ...(more ?? {}) }
       },
     },
   }
