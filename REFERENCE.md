@@ -142,6 +142,8 @@ interface DuplexLike {
   /** Error recorded on the duplex before `stream()` attached listeners, if any. */
   readonly errored?: unknown
   end(): unknown
+  /** Resumes an explicitly paused stream once a consumer attaches `onData`. */
+  resume?(): unknown
   /** Lets go of the stream at once, where it can: for one that handed over something that is not a message. */
   destroy?(): unknown
   on(event: 'data', listener: (chunk: Uint8Array) => void): unknown

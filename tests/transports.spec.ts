@@ -539,6 +539,84 @@ describe('stream() initialBytes', () => {
         globalThis.queueMicrotask = origQueueMicrotask
       }
     }
+
+    // 11. Explicitly paused Node PassThrough stays paused until initialBytes drains, then resumes and delivers initialBytes ahead of live chunks
+    {
+      const { PassThrough } = await import('node:stream')
+      const pt = new PassThrough()
+      pt.pause()
+      pt.write(encodeText('live-after-pause'))
+      const tPaused = stream(pt, { initialBytes: encodeText('pre-read') })
+      expect(pt.isPaused()).toBe(true)
+      const heard: Message[] = []
+      tPaused.onData((m) => { heard.push(m) })
+      // Stays paused while draining initialBytes so corrupt/rejected pre-read data never triggers live reads.
+      expect(pt.isPaused()).toBe(true)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(pt.isPaused()).toBe(false)
+      expect(heard).toEqual(['pre-read', 'live-after-pause'])
+      tPaused.close()
+    }
+
+    // 11b. Explicitly paused Node PassThrough WITHOUT initialBytes resumes immediately on onData
+    {
+      const { PassThrough } = await import('node:stream')
+      const pt = new PassThrough()
+      pt.pause()
+      pt.write(encodeText('only-live'))
+      const tPaused = stream(pt)
+      expect(pt.isPaused()).toBe(true)
+      const heard: Message[] = []
+      tPaused.onData((m) => { heard.push(m) })
+      expect(pt.isPaused()).toBe(false)
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(heard).toEqual(['only-live'])
+      tPaused.close()
+    }
+
+    // 11c. Split frame starting in initialBytes and finishing in a paused PassThrough reassembles cleanly
+    {
+      const { PassThrough } = await import('node:stream')
+      const full = encodeText('split-across-pause')
+      const pt = new PassThrough()
+      pt.pause()
+      pt.write(full.subarray(3))
+      const tPaused = stream(pt, { initialBytes: full.subarray(0, 3) })
+      const heard: Message[] = []
+      tPaused.onData((m) => { heard.push(m) })
+      await new Promise((resolve) => setImmediate(resolve))
+      expect(heard).toEqual(['split-across-pause'])
+      tPaused.close()
+    }
+
+    // 11d. Corrupt initialBytes or close() inside initial onData never calls duplex.resume()
+    {
+      let resumed = 0
+      const fBad = fakeDuplex()
+      const tBad = stream({ ...fBad.duplex, resume: () => { resumed++ } }, { initialBytes: new Uint8Array([99, 0, 0, 0, 0]) })
+      tBad.onData(() => {})
+      await Promise.resolve()
+      expect(resumed).toBe(0)
+
+      const fReject = fakeDuplex()
+      const tReject = stream({ ...fReject.duplex, resume: () => { resumed++ } }, { initialBytes: encodeText('reject-me') })
+      tReject.onData(() => { tReject.close() })
+      await Promise.resolve()
+      expect(resumed).toBe(0)
+    }
+
+    // 12. Does not call resume() on already-ended, aborted, destroyed, or errored duplexes (with or without initialBytes)
+    for (const dead of [{ readableEnded: true }, { readableAborted: true }, { destroyed: true }, { errored: new Error('E') }] as const) {
+      for (const opts of [{ initialBytes: encodeText('x') }, {}] as const) {
+        let resumed = 0
+        const f = fakeDuplex(dead)
+        const withResume: DuplexLike = { ...f.duplex, resume: () => { resumed++ } }
+        const t = stream(withResume, opts)
+        t.onData(() => {})
+        await Promise.resolve()
+        expect(resumed).toBe(0)
+      }
+    }
   })
 })
 

@@ -23,6 +23,8 @@ export interface DuplexLike {
   /** Error recorded on the duplex before `stream()` attached listeners, if any. */
   readonly errored?: unknown
   end(): unknown
+  /** Resumes an explicitly paused stream once a consumer attaches `onData`. */
+  resume?(): unknown
   /** Lets go of the stream at once, where it can: for one that handed over something that is not a message. */
   destroy?(): unknown
   on(event: 'data', listener: (chunk: Uint8Array) => void): unknown
@@ -187,6 +189,11 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
     phase = 'closed'
     try { duplex.end() } finally { closes.fire() }
   }
+  const resumeIfLive = (): void => {
+    if (phase === 'live' && !duplex.destroyed && !duplex.readableEnded && !duplex.readableAborted && duplex.errored == null) {
+      duplex.resume?.()
+    }
+  }
   return {
     send: (message) => {
       if (phase === 'closed' || duplex.destroyed || duplex.writableEnded || duplex.errored != null) return
@@ -227,9 +234,11 @@ export function stream(duplex: DuplexLike, options: StreamOptions = {}): Transpo
             }
           }
           if (takeError) throw takeError.error
+          resumeIfLive()
         })
       } else {
         phase = 'live'
+        resumeIfLive()
       }
     },
     onClose: closes.add,

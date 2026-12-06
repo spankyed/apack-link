@@ -174,11 +174,13 @@ describe('Link.drain()', () => {
     await turn()
     expect(await settled(dShown)).toBe(false)
 
-    // Ack seq 2 -> resolves dShown, pumps chunked tell across multiple seqs (3..N)
+    // Ack seq 2 -> resolves dShown, pumps chunked tell across multiple seqs (3..N), and waiting empties!
     bare.send(wire({ taken: 2 }))
     await turn()
     expect(await settled(dShown)).toBe(true)
     expect(await settled(dChunked)).toBe(false)
+    // Strict 1:1 barrier coalescing across the unpinned -> pinned transition!
+    expect(a.drain()).toBe(dChunked)
     const parts = a.kept()
     expect(parts).toBeGreaterThan(2)
 
